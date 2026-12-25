@@ -63,10 +63,25 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
                     let action = self.engine.selectPinyinCandidate(at: idx)
                     self.apply(action: action, to: self.resolvedClient())
                 },
+                onPrevPinyinPage: { [weak self] in
+                    guard let self else { return }
+                    self.engine.previousPinyinPage()
+                    self.updateUI(for: self.resolvedClient())
+                },
+                onNextPinyinPage: { [weak self] in
+                    guard let self else { return }
+                    self.engine.nextPinyinPage()
+                    self.updateUI(for: self.resolvedClient())
+                },
                 onSelectTranslation: { [weak self] idx in
                     guard let self else { return }
                     let action = self.engine.commitTranslationCandidate(at: idx)
                     self.apply(action: action, to: self.resolvedClient())
+                },
+                onCycleTranslation: { [weak self] delta in
+                    guard let self else { return }
+                    self.engine.cycleTranslationCandidate(delta: delta)
+                    self.updateUI(for: self.resolvedClient())
                 },
                 onToggleLanguage: { [weak self] in
                     guard let self else { return }
@@ -388,8 +403,19 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
     private func resolveCaretRect(from client: (any IMKTextInput)?) -> NSRect {
         var lineRect = NSRect.zero
         if let client {
-            _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
-            if lineRect.origin.x == 0 && lineRect.origin.y == 0 && lineRect.size == .zero {
+            // 1. Prefer IMKTextInput.firstRect(forCharacterRange:actualRange:) — most accurate across
+            // Chrome, Electron, VS Code, Slack, Safari, Notes, and Terminal.
+            var actualRange = NSRange(location: 0, length: 0)
+            let primary = client.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: &actualRange)
+            if primary.origin != .zero || primary.size != .zero {
+                lineRect = primary
+            }
+
+            // 2. Fallback to attributes(forCharacterIndex:lineHeightRectangle:) if firstRect returned zero
+            if lineRect.origin == .zero && lineRect.size == .zero {
+                _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+            }
+            if lineRect.origin == .zero && lineRect.size == .zero {
                 let idx = max(0, engine.markedText.utf16.count - 1)
                 _ = client.attributes(forCharacterIndex: idx, lineHeightRectangle: &lineRect)
             }
@@ -397,11 +423,14 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
 
         if lineRect.origin == .zero && lineRect.size == .zero {
             let mouse = NSEvent.mouseLocation
-            return NSRect(x: mouse.x, y: mouse.y - 24, width: 2, height: 20)
+            return NSRect(x: mouse.x, y: mouse.y - 26, width: 4, height: 24)
         }
 
-        if lineRect.height < 14 {
-            lineRect.size.height = 20
+        // Ensure generous line height so the panel never touches ascenders/descenders
+        if lineRect.height < 22 {
+            let delta = 22 - lineRect.height
+            lineRect.origin.y -= delta * 0.25
+            lineRect.size.height = 22
         }
         return lineRect
     }

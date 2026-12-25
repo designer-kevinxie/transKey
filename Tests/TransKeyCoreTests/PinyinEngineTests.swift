@@ -58,6 +58,24 @@ struct PinyinEngineTests {
         #expect(remaining == "kaihui")
     }
 
+    @Test("Converts everyday complex Chinese sentences accurately with 46k+ corpus lexicon")
+    func everydayComplexSentences() {
+        let s1 = engine.query("zhegejiemian")
+        #expect(s1.candidates.first?.text == "这个界面")
+
+        let s2 = engine.query("fuzhizhantie")
+        #expect(s2.candidates.first?.text == "复制粘贴")
+
+        let s3 = engine.query("kanbuqingchu")
+        #expect(s3.candidates.first?.text == "看不清楚")
+
+        let s4 = engine.query("shurufa")
+        #expect(s4.candidates.first?.text == "输入法")
+
+        let s5 = engine.query("houxuanci")
+        #expect(s5.candidates.first?.text == "候选词")
+    }
+
     @Test("User frequency learning boosts selected candidate")
     func userLearningBoostsRank() {
         let tempLexicon = PinyinLexicon(userDictURL: nil)

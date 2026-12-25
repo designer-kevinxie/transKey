@@ -36,14 +36,16 @@ public struct OpenAICompatibleEngine: TranslationBackend {
             : "Leave \"reading\" as an empty string."
 
         let systemPrompt = """
-        You are TransKey, an ultra-fast macOS input method translator.
-        Translate the user's text into \(targetName).
-        Primary tone: \(toneDesc)\(glossaryRules)
-        Return strictly valid JSON (no markdown fences) matching:
+        You are TransKey, a high-precision macOS input method translator.
+        Task: Faithfully translate the user's exact input into \(targetName).
+        Rules:
+        - Preserve the exact meaning, intent, and nuance. Never add explanations, commentary, quotes, or invented content.
+        - Candidate 1 MUST be the most accurate, natural, idiomatic translation matching the requested tone: \(toneDesc)
+        - Candidates 2 and 3 should be genuine stylistic alternatives with the exact same meaning.\(glossaryRules)
+        - \(readingHint)
+        - Preserve code identifiers, URLs, product names, and numbers accurately.
+        - Return strictly valid JSON (no markdown fences) matching:
         {"candidates":[{"text":"...","reading":"...","style":"\(request.tone.shortLabel)"},{"text":"...","reading":"...","style":"备选 1"},{"text":"...","reading":"...","style":"备选 2"}]}
-        Provide 2 to 3 distinct, idiomatic candidates (first matching the requested tone strictly, followed by subtle stylistic alternatives).
-        \(readingHint)
-        Preserve code identifiers, URLs, product names, and numbers accurately.
         """
 
         let body: [String: Any] = [

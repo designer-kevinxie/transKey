@@ -45,6 +45,8 @@ public enum MacKeyCode {
     public static let upArrow: UInt16 = 126
     public static let minus: UInt16 = 27
     public static let equal: UInt16 = 24
+    public static let leftBracket: UInt16 = 33
+    public static let rightBracket: UInt16 = 30
 }
 
 /// Live translation state rendered in the floating HUD.
@@ -113,7 +115,7 @@ public final class TransKeySessionEngine {
     private var pinyinQuery: PinyinQueryResult = .empty
     private var pinyinPage: Int = 0
     private var selectedPinyinIndex: Int = 0
-    private let pageSize = 5
+    private let pageSize = 7
 
     private var typingMode: TypingMode = .chinesePinyin
     private var targetLanguage: TargetLanguage
@@ -233,8 +235,31 @@ public final class TransKeySessionEngine {
             return .updateUI
         }
         acceptPinyinCandidate(candidate)
+        scheduleTranslation(immediate: false)
         syncHUD()
         return .updateUI
+    }
+
+    public func previousPinyinPage() {
+        guard !rawPinyin.isEmpty, pinyinPage > 0 else { return }
+        pinyinPage -= 1
+        selectedPinyinIndex = 0
+        syncHUD()
+    }
+
+    public func nextPinyinPage() {
+        guard !rawPinyin.isEmpty else { return }
+        let totalPages = max(1, (pinyinQuery.candidates.count + pageSize - 1) / pageSize)
+        guard pinyinPage + 1 < totalPages else { return }
+        pinyinPage += 1
+        selectedPinyinIndex = 0
+        syncHUD()
+    }
+
+    public func cycleTranslationCandidate(delta: Int) {
+        guard case .ready(let res) = translationState, res.candidates.count > 1 else { return }
+        selectedTranslationIndex = (selectedTranslationIndex + delta + res.candidates.count) % res.candidates.count
+        syncHUD()
     }
 
     /// Click handler from HUD UI to commit a specific translation candidate directly.
@@ -376,21 +401,14 @@ public final class TransKeySessionEngine {
                     return .updateUI
                 }
 
-            case MacKeyCode.minus where !rawPinyin.isEmpty:
-                if pinyinPage > 0 {
-                    pinyinPage -= 1
-                    selectedPinyinIndex = 0
-                    syncHUD()
-                }
+            case MacKeyCode.minus where !rawPinyin.isEmpty,
+                 MacKeyCode.leftBracket where !rawPinyin.isEmpty:
+                previousPinyinPage()
                 return .updateUI
 
-            case MacKeyCode.equal where !rawPinyin.isEmpty:
-                let totalPages = max(1, (pinyinQuery.candidates.count + pageSize - 1) / pageSize)
-                if pinyinPage + 1 < totalPages {
-                    pinyinPage += 1
-                    selectedPinyinIndex = 0
-                    syncHUD()
-                }
+            case MacKeyCode.equal where !rawPinyin.isEmpty,
+                 MacKeyCode.rightBracket where !rawPinyin.isEmpty:
+                nextPinyinPage()
                 return .updateUI
 
             default:

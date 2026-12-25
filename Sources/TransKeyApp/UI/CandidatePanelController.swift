@@ -19,7 +19,7 @@ final class CandidatePanelController {
 
     private init() {
         panel = NonActivatingHUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 140),
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 110),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -38,7 +38,10 @@ final class CandidatePanelController {
     func bind(
         hud: HUDViewModel,
         onSelectPinyin: @escaping (Int) -> Void,
+        onPrevPinyinPage: @escaping () -> Void,
+        onNextPinyinPage: @escaping () -> Void,
         onSelectTranslation: @escaping (Int) -> Void,
+        onCycleTranslation: @escaping (Int) -> Void,
         onToggleLanguage: @escaping () -> Void,
         onCycleTone: @escaping () -> Void,
         onToggleTypingMode: @escaping () -> Void,
@@ -47,7 +50,10 @@ final class CandidatePanelController {
         let rootView = CandidateHUDView(
             hud: hud,
             onSelectPinyin: onSelectPinyin,
+            onPrevPinyinPage: onPrevPinyinPage,
+            onNextPinyinPage: onNextPinyinPage,
             onSelectTranslation: onSelectTranslation,
+            onCycleTranslation: onCycleTranslation,
             onToggleLanguage: onToggleLanguage,
             onCycleTone: onCycleTone,
             onToggleTypingMode: onToggleTypingMode,
@@ -66,6 +72,12 @@ final class CandidatePanelController {
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        // Re-measure one runloop tick later after SwiftUI finishes async text wrapping
+        // so the panel never grows upward/downward onto the user's typed line.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panel.isVisible else { return }
+            self.repositionAndResize(near: self.lastAnchorRect)
+        }
     }
 
     func hide() {
@@ -75,12 +87,13 @@ final class CandidatePanelController {
     }
 
     private func repositionAndResize(near caretRect: NSRect) {
-        guard let contentView = panel.contentView else { return }
-        contentView.layoutSubtreeIfNeeded()
+        guard let hosting = hostingView else { return }
+        hosting.invalidateIntrinsicContentSize()
+        hosting.layoutSubtreeIfNeeded()
 
-        let fitting = contentView.fittingSize
-        let width = max(360, min(520, fitting.width > 0 ? fitting.width : 420))
-        let height = max(92, min(420, fitting.height > 0 ? fitting.height : 140))
+        let fitting = hosting.fittingSize
+        let width = max(360, min(520, fitting.width > 10 ? ceil(fitting.width) : 440))
+        let height = max(78, min(220, fitting.height > 10 ? ceil(fitting.height) : 112))
 
         // Locate the screen containing the caret (multi-monitor aware)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(caretRect.origin) })
@@ -88,16 +101,24 @@ final class CandidatePanelController {
             ?? NSScreen.screens.first
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let verticalGap: CGFloat = 6
-        var originX = caretRect.minX
-        var originY = caretRect.minY - height - verticalGap
+        let clearance: CGFloat = 10
+        let spaceBelow = caretRect.minY - visibleFrame.minY
+        let spaceAbove = visibleFrame.maxY - caretRect.maxY
 
-        // Flip above the text line if not enough room below
-        if originY < visibleFrame.minY + 8 {
-            originY = caretRect.maxY + verticalGap
+        // Prefer placing strictly BELOW the text line; flip strictly ABOVE if room below is insufficient.
+        var originY: CGFloat
+        if spaceBelow >= height + clearance + 6 {
+            originY = caretRect.minY - height - clearance
+        } else if spaceAbove >= height + clearance + 6 {
+            originY = caretRect.maxY + clearance
+        } else if spaceBelow >= spaceAbove {
+            originY = max(visibleFrame.minY + 6, caretRect.minY - height - clearance)
+        } else {
+            originY = min(visibleFrame.maxY - height - 6, caretRect.maxY + clearance)
         }
 
         // Clamp horizontally within screen bounds
+        var originX = caretRect.minX
         if originX + width > visibleFrame.maxX - 10 {
             originX = visibleFrame.maxX - width - 10
         }
@@ -105,14 +126,18 @@ final class CandidatePanelController {
             originX = visibleFrame.minX + 10
         }
 
-        // Final vertical safety clamp
-        if originY + height > visibleFrame.maxY - 10 {
-            originY = visibleFrame.maxY - height - 10
-        }
-        if originY < visibleFrame.minY + 10 {
-            originY = visibleFrame.minY + 10
+        // Final anti-occlusion guard: if clamping caused vertical overlap with the active text line,
+        // shift strictly above or below so the user's text is NEVER covered.
+        let textBand = caretRect.insetBy(dx: -4, dy: -4)
+        var frame = NSRect(x: originX, y: originY, width: width, height: height)
+        if frame.intersects(textBand) {
+            if spaceAbove >= spaceBelow {
+                frame.origin.y = caretRect.maxY + clearance
+            } else {
+                frame.origin.y = caretRect.minY - height - clearance
+            }
         }
 
-        panel.setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: true)
+        panel.setFrame(frame, display: true)
     }
 }
