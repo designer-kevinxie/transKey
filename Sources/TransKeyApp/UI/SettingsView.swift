@@ -6,6 +6,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case playground = "实时体验"
     case engines = "翻译引擎"
     case input = "输入与快捷键"
+    case memory = "输入记忆"
     case glossary = "术语词库"
     case history = "翻译历史"
 
@@ -16,6 +17,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .playground: return "sparkles.rectangle.stack"
         case .engines: return "cpu"
         case .input: return "keyboard"
+        case .memory: return "brain.head.profile"
         case .glossary: return "book.closed"
         case .history: return "clock.arrow.circlepath"
         }
@@ -48,6 +50,8 @@ struct SettingsView: View {
                     EnginesTabView(store: store)
                 case .input:
                     InputSettingsTabView(store: store)
+                case .memory:
+                    InputMemoryTabView(store: store)
                 case .glossary:
                     GlossaryTabView(store: store)
                 case .history:
@@ -636,6 +640,7 @@ private struct InputSettingsTabView: View {
                         }
                     }
 
+                    Toggle("开启中文输入偏好记忆（高频词、自造词与上下文自动靠前）", isOn: $store.inputMemoryEnabled)
                     Toggle("日语译文下方显示读音（假名 / 罗马音）", isOn: $store.showJapaneseReading)
                     Toggle("启用模糊拼音（zh/z, ch/c, sh/s, in/ing 等）", isOn: $store.fuzzyPinyinEnabled)
                     Toggle("中文拼音模式自动转换中文标点", isOn: $store.smartPunctuationEnabled)
@@ -670,7 +675,178 @@ private struct InputSettingsTabView: View {
     }
 }
 
-// MARK: - 4. Glossary Tab
+// MARK: - 4. Input Memory (Personal Chinese Dictionary) Tab
+
+private struct InputMemoryTabView: View {
+    @Bindable var store: SettingsStore
+    @State private var entries: [UserMemoryEntry] = []
+    @State private var bigramCount: Int = 0
+    @State private var searchText: String = ""
+    @State private var newPinyin: String = ""
+    @State private var newWord: String = ""
+    @State private var showClearConfirm: Bool = false
+
+    private let segmenter = PinyinSegmenter()
+
+    private var filteredEntries: [UserMemoryEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return entries }
+        return entries.filter {
+            $0.text.contains(q) ||
+            $0.pinyin.replacingOccurrences(of: " ", with: "").contains(q) ||
+            $0.pinyin.contains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("中文输入记忆（个人偏好词库）")
+                        .font(.title2.bold())
+                    Text("自动记住你高频输入的词、人名/专有名词自造词与前后词搭配，常用词会越打越靠前；全部数据仅存储在本地。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("启用记忆", isOn: $store.inputMemoryEnabled)
+                    .toggleStyle(.switch)
+            }
+
+            // Stats + quick actions
+            HStack(spacing: 12) {
+                Label("已记住 \(entries.count) 个词条", systemImage: "text.word.spacing")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Label("\(bigramCount) 条上下文搭配", systemImage: "arrow.triangle.branch")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TextField("搜索词语或拼音...", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 180)
+                Button("清空记忆", role: .destructive) {
+                    showClearConfirm = true
+                }
+                .disabled(entries.isEmpty && bigramCount == 0)
+            }
+
+            // Manual custom word + pin bar
+            HStack(spacing: 8) {
+                TextField("拼音（如 yijian 或 yi jian）", text: $newPinyin)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 200)
+                TextField("中文词（如 译键）", text: $newWord)
+                    .textFieldStyle(.roundedBorder)
+                Button("添加并置顶") {
+                    addManualEntry()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(newPinyin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if filteredEntries.isEmpty {
+                ContentUnavailableView(
+                    entries.isEmpty ? "还没有记录的中文偏好" : "没有匹配的记忆词条",
+                    systemImage: "brain.head.profile",
+                    description: Text(entries.isEmpty
+                        ? "使用 TransKey 正常输入中文后，你常选的字词与组合词会自动出现在这里，下次输入自动排在最前面。"
+                        : "换个关键词试试，或直接在上方手动添加常用词。")
+                )
+            } else {
+                List {
+                    ForEach(filteredEntries) { item in
+                        HStack(spacing: 10) {
+                            Text(item.text)
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(minWidth: 72, alignment: .leading)
+
+                            Text(item.pinyin.replacingOccurrences(of: " ", with: "'"))
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(.secondary)
+
+                            Spacer()
+
+                            Text("\(item.count) 次")
+                                .font(.caption.monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06))
+                                .clipShape(Capsule())
+
+                            Text(item.lastUsedAt, style: .relative)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 72, alignment: .trailing)
+
+                            Button {
+                                PinyinLexicon.shared.setPinned(id: item.id, isPinned: !item.isPinned)
+                                reload()
+                            } label: {
+                                Image(systemName: item.isPinned ? "star.fill" : "star")
+                                    .foregroundStyle(item.isPinned ? Color.orange : Color.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(item.isPinned ? "取消置顶" : "置顶该词（始终排第一）")
+
+                            Button(role: .destructive) {
+                                PinyinLexicon.shared.removeMemoryEntry(id: item.id)
+                                reload()
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("删除此记忆（移除误选词）")
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(22)
+        .onAppear { reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .transKeyUserMemoryDidChange)) { _ in
+            reload()
+        }
+        .confirmationDialog("确定要清空所有已学习的中文输入记忆吗？", isPresented: $showClearConfirm) {
+            Button("清空全部记忆", role: .destructive) {
+                PinyinLexicon.shared.clearAllMemory()
+                reload()
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func reload() {
+        entries = PinyinLexicon.shared.allMemoryEntries()
+        bigramCount = PinyinLexicon.shared.bigramCount()
+    }
+
+    private func addManualEntry() {
+        let rawPy = newPinyin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let word = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPy.isEmpty, !word.isEmpty else { return }
+
+        // Automatically segment continuous pinyin ("yijian" -> "yi jian") if user didn't add spaces
+        let normalizedPy: String
+        if rawPy.contains(" ") || rawPy.contains("'") {
+            normalizedPy = PinyinLexicon.normalizePinyin(rawPy)
+        } else if let seg = segmenter.segment(rawPy, maxPaths: 1).first, !seg.syllables.isEmpty {
+            normalizedPy = seg.syllables.joined(separator: " ")
+        } else {
+            normalizedPy = rawPy
+        }
+
+        PinyinLexicon.shared.addCustomWord(pinyin: normalizedPy, text: word, isPinned: true)
+        newPinyin = ""
+        newWord = ""
+        reload()
+    }
+}
+
+// MARK: - 5. Glossary Tab
 
 private struct GlossaryTabView: View {
     @Bindable var store: SettingsStore

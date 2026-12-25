@@ -36,16 +36,22 @@ public struct PinyinQueryResult: Equatable, Sendable {
     public static let empty = PinyinQueryResult(rawInput: "", syllables: [], formattedPinyin: "", candidates: [])
 }
 
-/// Full-sentence Viterbi + Prefix + Jianpin Pinyin Input Engine.
+/// Full-sentence Viterbi + Prefix + Jianpin Pinyin Input Engine with Adaptive User Memory.
 public final class PinyinEngine: Sendable {
     private let segmenter = PinyinSegmenter()
-    private let lexicon: PinyinLexicon
+    public let lexicon: PinyinLexicon
 
     public init(lexicon: PinyinLexicon = .shared) {
         self.lexicon = lexicon
     }
 
-    public func query(_ rawInput: String, fuzzy: Bool = false, limit: Int = 25) -> PinyinQueryResult {
+    public func query(
+        _ rawInput: String,
+        fuzzy: Bool = false,
+        contextText: String? = nil,
+        useMemory: Bool = true,
+        limit: Int = 28
+    ) -> PinyinQueryResult {
         let cleaned = rawInput.lowercased()
         guard !cleaned.isEmpty else { return .empty }
 
@@ -64,10 +70,15 @@ public final class PinyinEngine: Sendable {
             }
         }
 
-        // 1. Exact full-sequence matches across top segmentations (e.g. "fangan" -> "方案" AND "反感")
+        // 1. Exact full-sequence matches across top segmentations (user-learned & pinned words rank at the very top!)
         for seg in segmentations {
-            let exact = lexicon.exactMatches(for: seg.syllables, fuzzy: fuzzy)
-            for w in exact.prefix(6) {
+            let exact = lexicon.exactMatches(
+                for: seg.syllables,
+                fuzzy: fuzzy,
+                previousContext: contextText,
+                useMemory: useMemory
+            )
+            for w in exact.prefix(7) {
                 appendCandidate(
                     PinyinCandidate(
                         text: w.text,
@@ -79,10 +90,38 @@ public final class PinyinEngine: Sendable {
             }
         }
 
-        // 2. Viterbi full-sentence decoding for multi-syllable input (e.g. `mingtianxiawusandiankaihui` -> `明天下午三点开会`)
+        // 2. Jianpin (initial-only abbreviation) matches (e.g. `nh` -> `你好`, `mt` -> `明天`, `yj` -> `译键`)
+        // Must outrank single-char prefix Viterbi stitching whenever the user typed pure initials!
+        let isPureJianpin = syllables.count >= 2 && syllables.allSatisfy {
+            $0.count <= 2 && PinyinTable.initials.contains($0) && !PinyinTable.validSyllables.contains($0)
+        }
+        if isPureJianpin {
+            let jp = lexicon.jianpinMatches(
+                for: syllables,
+                previousContext: contextText,
+                useMemory: useMemory
+            )
+            for w in jp.prefix(8) {
+                appendCandidate(
+                    PinyinCandidate(
+                        text: w.text,
+                        consumedSyllableCount: syllables.count,
+                        matchedPinyin: w.pinyin,
+                        isFullMatch: true
+                    )
+                )
+            }
+        }
+
+        // 3. Viterbi full-sentence decoding for multi-syllable input (incorporating learned phrases & bigrams!)
         if syllables.count >= 2 {
             for seg in segmentations.prefix(2) {
-                if let sentence = viterbiDecode(seg.syllables, fuzzy: fuzzy) {
+                if let sentence = viterbiDecode(
+                    seg.syllables,
+                    fuzzy: fuzzy,
+                    contextText: contextText,
+                    useMemory: useMemory
+                ) {
                     appendCandidate(
                         PinyinCandidate(
                             text: sentence.text,
@@ -95,9 +134,13 @@ public final class PinyinEngine: Sendable {
             }
         }
 
-        // 3. Jianpin (initial-only abbreviation) matches (e.g. `nh` -> `你好`, `mt` -> `明天`, `zg` -> `中国`)
-        if syllables.count >= 2 && syllables.allSatisfy({ $0.count <= 2 && PinyinTable.initials.contains($0) }) {
-            let jp = lexicon.jianpinMatches(for: syllables)
+        // Also check jianpin when all tokens are valid initials (including rare edge cases)
+        if !isPureJianpin && syllables.count >= 2 && syllables.allSatisfy({ $0.count <= 2 && PinyinTable.initials.contains($0) }) {
+            let jp = lexicon.jianpinMatches(
+                for: syllables,
+                previousContext: contextText,
+                useMemory: useMemory
+            )
             for w in jp.prefix(8) {
                 appendCandidate(
                     PinyinCandidate(
@@ -114,7 +157,12 @@ public final class PinyinEngine: Sendable {
         if syllables.count > 1 {
             for length in stride(from: min(syllables.count - 1, 5), through: 2, by: -1) {
                 let prefixSyllables = Array(syllables.prefix(length))
-                let matches = lexicon.exactMatches(for: prefixSyllables, fuzzy: fuzzy)
+                let matches = lexicon.exactMatches(
+                    for: prefixSyllables,
+                    fuzzy: fuzzy,
+                    previousContext: contextText,
+                    useMemory: useMemory
+                )
                 for w in matches.prefix(4) {
                     appendCandidate(
                         PinyinCandidate(
@@ -130,7 +178,12 @@ public final class PinyinEngine: Sendable {
 
         // 5. First-syllable exact character matches (or prefix matches if incomplete)
         let first = syllables[0]
-        let firstExact = lexicon.exactMatches(for: [first], fuzzy: fuzzy)
+        let firstExact = lexicon.exactMatches(
+            for: [first],
+            fuzzy: fuzzy,
+            previousContext: contextText,
+            useMemory: useMemory
+        )
         for w in firstExact.prefix(limit) {
             appendCandidate(
                 PinyinCandidate(
@@ -143,7 +196,11 @@ public final class PinyinEngine: Sendable {
         }
 
         if firstExact.isEmpty || (syllables.count == 1 && firstExact.count < 5) {
-            let prefixMatches = lexicon.singlePrefixMatches(for: first)
+            let prefixMatches = lexicon.singlePrefixMatches(
+                for: first,
+                previousContext: contextText,
+                useMemory: useMemory
+            )
             for w in prefixMatches.prefix(10) {
                 appendCandidate(
                     PinyinCandidate(
@@ -164,8 +221,20 @@ public final class PinyinEngine: Sendable {
         )
     }
 
-    public func recordSelection(_ candidate: PinyinCandidate) {
-        lexicon.recordSelection(pinyin: candidate.matchedPinyin, text: candidate.text)
+    public func recordSelection(_ candidate: PinyinCandidate, previousContext: String? = nil) {
+        lexicon.recordSelection(
+            pinyin: candidate.matchedPinyin,
+            text: candidate.text,
+            previousContext: previousContext
+        )
+    }
+
+    public func recordPhrase(pinyin: String, text: String, previousContext: String? = nil) {
+        lexicon.recordSelection(
+            pinyin: pinyin,
+            text: text,
+            previousContext: previousContext
+        )
     }
 
     /// Computes remaining raw pinyin after committing the first `consumedSyllableCount` syllables.
@@ -182,7 +251,12 @@ public final class PinyinEngine: Sendable {
         let pinyinParts: [String]
     }
 
-    private func viterbiDecode(_ syllables: [String], fuzzy: Bool) -> (text: String, pinyin: String)? {
+    private func viterbiDecode(
+        _ syllables: [String],
+        fuzzy: Bool,
+        contextText: String?,
+        useMemory: Bool
+    ) -> (text: String, pinyin: String)? {
         let n = syllables.count
         guard n >= 2 else { return nil }
 
@@ -192,14 +266,25 @@ public final class PinyinEngine: Sendable {
         for i in 0..<n {
             guard let prev = dp[i] else { continue }
             let maxSpan = min(6, n - i)
+            let localContext: String? = prev.text.isEmpty ? contextText : prev.text
 
             for span in 1...maxSpan {
                 let slice = Array(syllables[i..<(i + span)])
                 let bestWord: LexiconWord?
 
-                if let exact = lexicon.exactMatches(for: slice, fuzzy: fuzzy).first {
+                if let exact = lexicon.exactMatches(
+                    for: slice,
+                    fuzzy: fuzzy,
+                    previousContext: localContext,
+                    useMemory: useMemory
+                ).first {
                     bestWord = exact
-                } else if span == 1, let prefix = lexicon.singlePrefixMatches(for: slice[0]).first {
+                } else if span == 1,
+                          let prefix = lexicon.singlePrefixMatches(
+                            for: slice[0],
+                            previousContext: localContext,
+                            useMemory: useMemory
+                          ).first {
                     bestWord = LexiconWord(text: prefix.text, weight: max(100, prefix.weight / 4), pinyin: prefix.pinyin)
                 } else {
                     bestWord = nil

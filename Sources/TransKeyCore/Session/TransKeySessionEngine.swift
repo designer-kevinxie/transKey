@@ -111,6 +111,15 @@ public final class TransKeySessionEngine {
     private let configProvider: @MainActor () -> TransKeyConfiguration
 
     private var composedText: String = ""
+    /// Tracks each Chinese segment accepted during the current sentence so that upon commit
+    /// we learn both individual selections, bigram transitions, and newly stitched compound phrases
+    /// — while cleanly discarding any segment the user backspaced away!
+    private struct AcceptedSegment {
+        let pinyin: String
+        let text: String
+    }
+    private var acceptedSegments: [AcceptedSegment] = []
+
     private var rawPinyin: String = ""
     private var pinyinQuery: PinyinQueryResult = .empty
     private var pinyinPage: Int = 0
@@ -268,6 +277,7 @@ public final class TransKeySessionEngine {
               let candidate = res.candidates[safe: index] else {
             return .updateUI
         }
+        learnCurrentSessionMemory()
         let record = makeHistoryRecord(from: res, chosen: candidate)
         resetBuffer()
         syncHUD()
@@ -290,6 +300,7 @@ public final class TransKeySessionEngine {
                 if let digit = Int(event.charactersIgnoringModifiers), (1...3).contains(digit) {
                     if case .ready(let res) = translationState,
                        let chosen = res.candidates[safe: digit - 1] {
+                        learnCurrentSessionMemory()
                         let record = makeHistoryRecord(from: res, chosen: chosen)
                         resetBuffer()
                         syncHUD()
@@ -515,6 +526,7 @@ public final class TransKeySessionEngine {
 
         // Shift+Return commits original source text untranslated
         if commitOriginal {
+            learnCurrentSessionMemory()
             resetBuffer()
             syncHUD()
             return .commit(text: source, historyRecord: nil)
@@ -526,9 +538,7 @@ public final class TransKeySessionEngine {
            lastTranslatedTarget == targetLanguage,
            lastTranslatedTone == tone,
            let candidate = result.candidates[safe: selectedTranslationIndex] {
-            if !rawPinyin.isEmpty, let activePy = currentSelectedPinyinCandidate {
-                pinyinEngine.recordSelection(activePy)
-            }
+            learnCurrentSessionMemory()
             let record = makeHistoryRecord(from: result, chosen: candidate)
             resetBuffer()
             syncHUD()
@@ -556,6 +566,15 @@ public final class TransKeySessionEngine {
             }
         } else if !composedText.isEmpty {
             composedText.removeLast()
+            // Keep acceptedSegments consistent when user backspaces away a mistake (don't learn typos!)
+            if let last = acceptedSegments.last {
+                if last.text.count <= 1 {
+                    acceptedSegments.removeLast()
+                } else {
+                    // Partial deletion breaks the exact pinyin alignment of that last segment; drop it from learning
+                    acceptedSegments.removeLast()
+                }
+            }
         }
 
         if isComposing {
@@ -582,7 +601,7 @@ public final class TransKeySessionEngine {
 
     private func acceptPinyinCandidate(_ candidate: PinyinCandidate) {
         composedText += candidate.text
-        pinyinEngine.recordSelection(candidate)
+        acceptedSegments.append(AcceptedSegment(pinyin: candidate.matchedPinyin, text: candidate.text))
         let remaining = pinyinEngine.remainingRawInput(afterConsuming: candidate.consumedSyllableCount, from: pinyinQuery)
         if remaining.isEmpty {
             clearPinyinState()
@@ -595,7 +614,7 @@ public final class TransKeySessionEngine {
     private func flushTopPinyinCandidate() {
         if let top = currentSelectedPinyinCandidate {
             composedText += top.text
-            pinyinEngine.recordSelection(top)
+            acceptedSegments.append(AcceptedSegment(pinyin: top.matchedPinyin, text: top.text))
         } else {
             composedText += rawPinyin
         }
@@ -603,10 +622,66 @@ public final class TransKeySessionEngine {
     }
 
     private func refreshPinyinQuery() {
-        let fuzzy = configProvider().fuzzyPinyinEnabled
-        pinyinQuery = pinyinEngine.query(rawPinyin, fuzzy: fuzzy)
+        let cfg = configProvider()
+        pinyinQuery = pinyinEngine.query(
+            rawPinyin,
+            fuzzy: cfg.fuzzyPinyinEnabled,
+            contextText: composedText.isEmpty ? nil : composedText,
+            useMemory: cfg.inputMemoryEnabled
+        )
         pinyinPage = 0
         selectedPinyinIndex = 0
+    }
+
+    /// Commits learned preferences to `PinyinLexicon` once the user actually confirms their input:
+    /// 1. Individual word/character selections + bigram context transitions
+    /// 2. Newly stitched compound phrases (2–6 syllables combined across consecutive segments, e.g. `yi`+`jian` -> `译键`)
+    private func learnCurrentSessionMemory() {
+        guard configProvider().inputMemoryEnabled else { return }
+
+        var segments = acceptedSegments
+        if !rawPinyin.isEmpty, let activePy = currentSelectedPinyinCandidate {
+            segments.append(AcceptedSegment(pinyin: activePy.matchedPinyin, text: activePy.text))
+        }
+        guard !segments.isEmpty else { return }
+
+        // 1. Record each confirmed segment with its preceding segment as bigram context
+        var runningContext = ""
+        for seg in segments {
+            pinyinEngine.recordPhrase(
+                pinyin: seg.pinyin,
+                text: seg.text,
+                previousContext: runningContext.isEmpty ? nil : runningContext
+            )
+            runningContext += seg.text
+        }
+
+        // 2. Learn compound phrases from adjacent pure-Hanzi segments (2..6 characters total)
+        // e.g. picking `凯` (`kai`) + `文` (`wen`) automatically learns `kai wen` -> `凯文`!
+        guard segments.count >= 2 else { return }
+        for i in 0..<(segments.count - 1) {
+            var mergedText = segments[i].text
+            var mergedPinyin = [segments[i].pinyin]
+            guard PinyinLexicon.isPureHanzi(mergedText) else { continue }
+
+            for j in (i + 1)..<segments.count {
+                let next = segments[j]
+                guard PinyinLexicon.isPureHanzi(next.text) else { break }
+                mergedText += next.text
+                mergedPinyin.append(next.pinyin)
+                let charLen = mergedText.count
+                guard charLen <= 6 else { break }
+                if charLen >= 2 {
+                    let combinedPinyin = mergedPinyin.joined(separator: " ")
+                    let prevCtx = i > 0 ? segments[i - 1].text : nil
+                    pinyinEngine.recordPhrase(
+                        pinyin: combinedPinyin,
+                        text: mergedText,
+                        previousContext: prevCtx
+                    )
+                }
+            }
+        }
     }
 
     private func clearPinyinState() {
@@ -709,6 +784,7 @@ public final class TransKeySessionEngine {
         selectedTranslationIndex = 0
 
         if commitOnTranslationReady, let chosen = result.candidates.first {
+            learnCurrentSessionMemory()
             let record = makeHistoryRecord(from: result, chosen: chosen)
             resetBuffer()
             syncHUD()
@@ -725,6 +801,7 @@ public final class TransKeySessionEngine {
         translationState = .error(message)
 
         if commitOnTranslationReady {
+            learnCurrentSessionMemory()
             // If user hit Return and translation failed, commit original text rather than losing their input!
             resetBuffer()
             syncHUD()
@@ -752,6 +829,7 @@ public final class TransKeySessionEngine {
         translationTask = nil
         generation &+= 1
         composedText = ""
+        acceptedSegments.removeAll()
         clearPinyinState()
         translationState = .idle
         selectedTranslationIndex = 0

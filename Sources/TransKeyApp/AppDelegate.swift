@@ -63,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PinyinLexicon.shared.flushToDisk()
         CandidatePanelController.shared.hide()
     }
 }

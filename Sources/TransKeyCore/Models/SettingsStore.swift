@@ -11,6 +11,7 @@ public struct TransKeyConfiguration: Sendable, Equatable {
     public var showJapaneseReading: Bool
     public var fuzzyPinyinEnabled: Bool
     public var smartPunctuationEnabled: Bool
+    public var inputMemoryEnabled: Bool
     public var geminiAPIKey: String
     public var geminiModel: String
     public var openAIBaseURL: String
@@ -29,6 +30,7 @@ public struct TransKeyConfiguration: Sendable, Equatable {
         showJapaneseReading: Bool = true,
         fuzzyPinyinEnabled: Bool = false,
         smartPunctuationEnabled: Bool = true,
+        inputMemoryEnabled: Bool = true,
         geminiAPIKey: String = "",
         geminiModel: String = "gemini-3.5-flash-lite",
         openAIBaseURL: String = "https://api.openai.com/v1",
@@ -46,6 +48,7 @@ public struct TransKeyConfiguration: Sendable, Equatable {
         self.showJapaneseReading = showJapaneseReading
         self.fuzzyPinyinEnabled = fuzzyPinyinEnabled
         self.smartPunctuationEnabled = smartPunctuationEnabled
+        self.inputMemoryEnabled = inputMemoryEnabled
         self.geminiAPIKey = geminiAPIKey
         self.geminiModel = geminiModel
         self.openAIBaseURL = openAIBaseURL
@@ -93,6 +96,7 @@ public final class SettingsStore {
         static let showJapaneseReading = "tk.showJapaneseReading"
         static let fuzzyPinyin = "tk.fuzzyPinyin"
         static let smartPunctuation = "tk.smartPunctuation"
+        static let inputMemory = "tk.inputMemory"
         static let geminiModel = "tk.geminiModel"
         static let openAIBaseURL = "tk.openAIBaseURL"
         static let openAIModel = "tk.openAIModel"
@@ -134,6 +138,10 @@ public final class SettingsStore {
 
     public var smartPunctuationEnabled: Bool {
         didSet { defaults.set(smartPunctuationEnabled, forKey: Keys.smartPunctuation) }
+    }
+
+    public var inputMemoryEnabled: Bool {
+        didSet { defaults.set(inputMemoryEnabled, forKey: Keys.inputMemory) }
     }
 
     public var geminiModel: String {
@@ -207,6 +215,7 @@ public final class SettingsStore {
         self.showJapaneseReading = defaults.object(forKey: Keys.showJapaneseReading) as? Bool ?? true
         self.fuzzyPinyinEnabled = defaults.object(forKey: Keys.fuzzyPinyin) as? Bool ?? false
         self.smartPunctuationEnabled = defaults.object(forKey: Keys.smartPunctuation) as? Bool ?? true
+        self.inputMemoryEnabled = defaults.object(forKey: Keys.inputMemory) as? Bool ?? true
         self.geminiModel = defaults.string(forKey: Keys.geminiModel) ?? "gemini-3.5-flash-lite"
         self.openAIBaseURL = defaults.string(forKey: Keys.openAIBaseURL) ?? "https://api.openai.com/v1"
         self.openAIModel = defaults.string(forKey: Keys.openAIModel) ?? "gpt-4.1-mini"
@@ -250,6 +259,7 @@ public final class SettingsStore {
             showJapaneseReading: showJapaneseReading,
             fuzzyPinyinEnabled: fuzzyPinyinEnabled,
             smartPunctuationEnabled: smartPunctuationEnabled,
+            inputMemoryEnabled: inputMemoryEnabled,
             geminiAPIKey: geminiAPIKey,
             geminiModel: geminiModel,
             openAIBaseURL: openAIBaseURL,

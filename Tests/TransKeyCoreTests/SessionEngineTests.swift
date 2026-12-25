@@ -191,6 +191,53 @@ struct SessionEngineTests {
         }
     }
 
+    @Test("Stitching single characters and committing automatically learns compound phrase and ignores backspaced typos")
+    func sessionLearnsCompoundPhraseAndIgnoresBackspacedTypos() {
+        let lex = PinyinLexicon(userDictURL: nil, persistToDisk: false)
+        lex.loadFromTSV("""
+        kai\t开\t180000
+        kai\t凯\t60000
+        wen\t问\t160000
+        wen\t文\t120000
+        kai wen\t开问\t150000
+        """)
+        let config = TransKeyConfiguration(autoLiveTranslate: false, inputMemoryEnabled: true)
+        let session = TransKeySessionEngine(
+            pinyinEngine: PinyinEngine(lexicon: lex),
+            translator: MockTranslator(),
+            configProvider: { config }
+        )
+
+        // 1. Type `kai`, accidentally pick #1 (`开`), backspace it away (must NOT pollute memory!), then pick #2 (`凯`)
+        typeASCII("kai", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        #expect(session.markedText == "开")
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.backspace))
+        #expect(!session.isComposing)
+
+        // Now type `kai` -> select #2 (`凯`), then `wen` -> select #2 (`文`), then Shift+Return to commit!
+        typeASCII("kai", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: 19, characters: "2"))
+        #expect(session.markedText == "凯")
+
+        typeASCII("wen", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: 19, characters: "2"))
+        #expect(session.markedText == "凯文")
+
+        let commit = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.returnKey, modifiers: [.shift]))
+        #expect(commit == .commit(text: "凯文", historyRecord: nil))
+
+        // Next time user types `kaiwen` directly, `凯文` is ALREADY #1!
+        typeASCII("kaiwen", into: session)
+        #expect(session.markedText == "凯文")
+        #expect(session.hud.pinyinPageCandidates.first?.text == "凯文")
+
+        // Verify backspaced typo `开` was NOT learned
+        let learnedTexts = lex.allMemoryEntries().map(\.text)
+        #expect(learnedTexts.contains("凯文"))
+        #expect(!learnedTexts.contains("开"))
+    }
+
     @Test("App Command shortcuts pass through untouched")
     func commandShortcutsPassThrough() {
         let session = makeSession()

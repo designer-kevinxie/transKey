@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import TransKeyCore
 
@@ -78,8 +79,8 @@ struct PinyinEngineTests {
 
     @Test("User frequency learning boosts selected candidate")
     func userLearningBoostsRank() {
-        let tempLexicon = PinyinLexicon(userDictURL: nil)
-        tempLexicon.loadFromTSV("ce shi\t测试\t50000\nce shi\t侧室\t45000\n")
+        let tempLexicon = PinyinLexicon(userDictURL: nil, persistToDisk: false)
+        tempLexicon.loadFromTSV("ce shi\t测试\t150000\nce shi\t侧室\t45000\n")
         let customEngine = PinyinEngine(lexicon: tempLexicon)
 
         let before = customEngine.query("ceshi")
@@ -90,5 +91,64 @@ struct PinyinEngineTests {
         }
         let after = customEngine.query("ceshi")
         #expect(after.candidates.first?.text == "侧室")
+    }
+
+    @Test("User memory persists custom compound phrases across restarts and supports jianpin")
+    func userMemoryPersistsAcrossRestartAndJianpin() throws {
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("transkey_mem_test_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        // Session 1: learn a brand-new compound phrase `yi jian` -> `译键`
+        let lex1 = PinyinLexicon(userDictURL: tempFile, persistToDisk: true)
+        lex1.loadFromTSV("yi\t一\t194000\nyi\t译\t84000\njian\t见\t120000\njian\t键\t90000\nyi jian\t意见\t160000\n")
+        lex1.recordSelection(pinyin: "yi jian", text: "译键")
+        lex1.recordSelection(pinyin: "yi jian", text: "译键")
+        lex1.flushToDisk()
+
+        // Session 2: brand new lexicon instance loading from disk (simulating app restart!)
+        let lex2 = PinyinLexicon(userDictURL: tempFile, persistToDisk: true)
+        lex2.loadFromTSV("yi\t一\t194000\nyi\t译\t84000\njian\t见\t120000\njian\t键\t90000\nyi jian\t意见\t160000\n")
+        lex2.loadUserMemory()
+        let engine2 = PinyinEngine(lexicon: lex2)
+
+        // Full pinyin should put learned `译键` at #1 over `意见`!
+        let fullQuery = engine2.query("yijian")
+        #expect(fullQuery.candidates.first?.text == "译键")
+
+        // Jianpin `yj` should ALSO surface learned `译键` at #1!
+        let jpQuery = engine2.query("yj")
+        #expect(jpQuery.candidates.first?.text == "译键")
+
+        // Deleting from memory restores default `意见` cleanly
+        if let entry = lex2.allMemoryEntries().first(where: { $0.text == "译键" }) {
+            lex2.removeMemoryEntry(id: entry.id)
+        }
+        let afterDelete = engine2.query("yijian")
+        #expect(afterDelete.candidates.first?.text == "意见")
+    }
+
+    @Test("Bigram memory promotes habitual next word based on preceding context")
+    func bigramContextPrediction() {
+        let lex = PinyinLexicon(userDictURL: nil, persistToDisk: false)
+        lex.loadFromTSV("da kai\t打开\t150000\nshe zhi\t设置\t140000\nshe zhi\t社址\t60000\n")
+        let eng = PinyinEngine(lexicon: lex)
+
+        // Learn that after `打开`, user prefers `社址` (contrived to prove bigram overcomes base gap)
+        lex.recordSelection(pinyin: "she zhi", text: "社址", previousContext: "打开")
+        // Verify context boosts `社址` when preceded by `打开`
+        let withContext = eng.query("shezhi", contextText: "打开")
+        #expect(withContext.candidates.first?.text == "社址")
+    }
+
+    @Test("Pinning custom word forces it to #1 and disabling memory ignores learned boosts")
+    func pinningAndMemoryToggle() {
+        let lex = PinyinLexicon(userDictURL: nil, persistToDisk: false)
+        lex.loadFromTSV("kai wen\t开文\t180000\n")
+        lex.addCustomWord(pinyin: "kai wen", text: "凯文", isPinned: true)
+        let eng = PinyinEngine(lexicon: lex)
+
+        #expect(eng.query("kaiwen", useMemory: true).candidates.first?.text == "凯文")
+        #expect(eng.query("kaiwen", useMemory: false).candidates.first?.text == "开文")
     }
 }
