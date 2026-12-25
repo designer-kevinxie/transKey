@@ -76,8 +76,8 @@ public struct OpenAICompatibleEngine: TranslationBackend {
         }
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw TranslationEngineError.networkFailure("HTTP \(http.statusCode): \(errText.prefix(160))")
+            let errText = GeminiEngine.extractAPIErrorMessage(from: data) ?? "HTTP \(http.statusCode)"
+            throw TranslationEngineError.apiError(provider: "LLM", statusCode: http.statusCode, message: errText)
         }
 
         return try Self.parseOpenAIResponse(

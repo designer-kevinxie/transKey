@@ -6,6 +6,7 @@ public enum TranslationEngineError: Error, LocalizedError, Sendable {
     case notConfigured(String)
     case unavailable(String)
     case languagePackNotInstalled(source: String, target: String)
+    case apiError(provider: String, statusCode: Int, message: String)
     case networkFailure(String)
     case invalidResponse(String)
     case cancelled
@@ -20,8 +21,10 @@ public enum TranslationEngineError: Error, LocalizedError, Sendable {
             return msg
         case .languagePackNotInstalled(let src, let dst):
             return "Apple 离线语言包未安装 (\(src) → \(dst))，可在偏好设置中一键下载"
+        case .apiError(let provider, let statusCode, let message):
+            return "\(provider) 接口错误 (HTTP \(statusCode)): \(message)"
         case .networkFailure(let msg):
-            return "网络请求失败: \(msg)"
+            return "网络连接失败: \(msg)"
         case .invalidResponse(let msg):
             return "翻译结果解析失败: \(msg)"
         case .cancelled:

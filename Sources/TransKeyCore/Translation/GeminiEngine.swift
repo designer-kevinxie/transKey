@@ -60,21 +60,36 @@ public struct GeminiEngine: TranslationBackend {
             url: url,
             apiKey: apiKey,
             model: model,
-            request: request
+            request: request,
+            includeResponseFormat: true
         )
 
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: urlRequest)
-        } catch is CancellationError {
-            throw TranslationEngineError.cancelled
-        } catch {
-            throw TranslationEngineError.networkFailure(error.localizedDescription)
-        }
+        let (data, response) = try await perform(urlRequest)
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let errText = Self.extractAPIErrorMessage(from: data) ?? "HTTP \(http.statusCode)"
-            throw TranslationEngineError.networkFailure("Gemini HTTP \(http.statusCode): \(errText)")
+            // If a specific model/tier rejects structured response_format, retry cleanly without it
+            if http.statusCode == 400 && errText.localizedCaseInsensitiveContains("response_format") {
+                let fallbackReq = try Self.buildURLRequest(
+                    url: url,
+                    apiKey: apiKey,
+                    model: model,
+                    request: request,
+                    includeResponseFormat: false
+                )
+                let (retryData, retryResponse) = try await perform(fallbackReq)
+                if let retryHTTP = retryResponse as? HTTPURLResponse, !(200...299).contains(retryHTTP.statusCode) {
+                    let retryErr = Self.extractAPIErrorMessage(from: retryData) ?? "HTTP \(retryHTTP.statusCode)"
+                    throw TranslationEngineError.apiError(provider: "Gemini", statusCode: retryHTTP.statusCode, message: retryErr)
+                }
+                return try Self.parseInteractionsResponse(
+                    data: retryData,
+                    targetLanguage: request.targetLanguage,
+                    showReading: cfg.showJapaneseReading,
+                    defaultStyle: request.tone.shortLabel
+                )
+            }
+            throw TranslationEngineError.apiError(provider: "Gemini", statusCode: http.statusCode, message: errText)
         }
 
         return try Self.parseInteractionsResponse(
@@ -85,11 +100,22 @@ public struct GeminiEngine: TranslationBackend {
         )
     }
 
+    private func perform(_ urlRequest: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: urlRequest)
+        } catch is CancellationError {
+            throw TranslationEngineError.cancelled
+        } catch {
+            throw TranslationEngineError.networkFailure(error.localizedDescription)
+        }
+    }
+
     public static func buildURLRequest(
         url: URL,
         apiKey: String,
         model: String,
-        request: TranslationRequest
+        request: TranslationRequest,
+        includeResponseFormat: Bool = true
     ) throws -> URLRequest {
         let targetName = request.targetLanguage == .english ? "English" : "Japanese"
         let toneDesc = request.tone.promptInstruction(for: request.targetLanguage)
@@ -114,22 +140,44 @@ public struct GeminiEngine: TranslationBackend {
         """
 
         let thinkingLevel = GeminiModelOption.recommendedThinkingLevel(for: model)
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": model,
             "system_instruction": systemInstruction,
             "input": request.text,
             "store": false,
             "generation_config": [
                 "thinking_level": thinkingLevel
-            ],
-            "response_format": [
-                "type": "json_object"
             ]
         ]
 
+        if includeResponseFormat {
+            payload["response_format"] = [
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": [
+                    "type": "object",
+                    "properties": [
+                        "candidates": [
+                            "type": "array",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "text": ["type": "string"],
+                                    "reading": ["type": "string"],
+                                    "style": ["type": "string"]
+                                ],
+                                "required": ["text", "reading", "style"]
+                            ]
+                        ]
+                    ],
+                    "required": ["candidates"]
+                ]
+            ]
+        }
+
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
-        urlRequest.timeoutInterval = 10
+        urlRequest.timeoutInterval = 12
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         urlRequest.setValue("2026-05-20", forHTTPHeaderField: "Api-Revision")
@@ -174,7 +222,6 @@ public struct GeminiEngine: TranslationBackend {
     }
 
     private static func extractOutputText(from root: [String: Any]) -> String? {
-        // 1. Standard Interactions API `steps` schema: collect trailing `model_output` text parts
         if let steps = root["steps"] as? [[String: Any]] {
             var chunks: [String] = []
             for step in steps {
@@ -194,7 +241,6 @@ public struct GeminiEngine: TranslationBackend {
             }
         }
 
-        // 2. Fallback for `output_text` or legacy `outputs` array
         if let direct = root["output_text"] as? String, !direct.isEmpty {
             return direct
         }
@@ -207,16 +253,25 @@ public struct GeminiEngine: TranslationBackend {
         return nil
     }
 
-    private static func extractAPIErrorMessage(from data: Data) -> String? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return String(data: data, encoding: .utf8).map { String($0.prefix(160)) }
+    /// Parses error messages from both JSON object `{"error":{"message":...}}`
+    /// and JSON array `[{"error":{"message":...}}]` responses returned by Google APIs.
+    public static func extractAPIErrorMessage(from data: Data) -> String? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) {
+            if let dict = obj as? [String: Any] {
+                if let err = dict["error"] as? [String: Any], let msg = err["message"] as? String {
+                    return msg
+                }
+                if let msg = dict["message"] as? String {
+                    return msg
+                }
+            } else if let arr = obj as? [[String: Any]] {
+                for item in arr {
+                    if let err = item["error"] as? [String: Any], let msg = err["message"] as? String {
+                        return msg
+                    }
+                }
+            }
         }
-        if let err = root["error"] as? [String: Any], let msg = err["message"] as? String {
-            return msg
-        }
-        if let msg = root["message"] as? String {
-            return msg
-        }
-        return nil
+        return String(data: data, encoding: .utf8).map { String($0.prefix(200)) }
     }
 }

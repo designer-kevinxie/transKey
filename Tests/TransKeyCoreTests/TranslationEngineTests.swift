@@ -162,6 +162,17 @@ struct TranslationEngineTests {
         let genCfg = json?["generation_config"] as? [String: Any]
         #expect(genCfg?["thinking_level"] as? String == "minimal")
         #expect(genCfg?["temperature"] == nil)
+
+        let respFmt = json?["response_format"] as? [String: Any]
+        #expect(respFmt?["type"] as? String == "text")
+        #expect(respFmt?["mime_type"] as? String == "application/json")
+        #expect(respFmt?["schema"] != nil)
+
+        // Verify array-wrapped Google RPC error extraction
+        let arrayErr = Data("""
+        [{"error":{"code":400,"message":"API key not valid. Please pass a valid API key."}}]
+        """.utf8)
+        #expect(GeminiEngine.extractAPIErrorMessage(from: arrayErr) == "API key not valid. Please pass a valid API key.")
     }
 
     @Test("Gemini Interactions API parser extracts multi-candidate translations from model_output steps")

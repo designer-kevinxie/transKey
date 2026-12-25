@@ -46,7 +46,8 @@ public struct GoogleTranslateEngine: TranslationBackend {
         }
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw TranslationEngineError.networkFailure("HTTP \(http.statusCode)")
+            let hint = http.statusCode == 429 ? "免费接口触发频控限流，建议配置 Gemini 或下载 Apple 离线语言包" : "HTTP \(http.statusCode)"
+            throw TranslationEngineError.apiError(provider: "Google", statusCode: http.statusCode, message: hint)
         }
 
         return try Self.parseResponse(

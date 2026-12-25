@@ -65,7 +65,8 @@ public struct DeepLEngine: TranslationBackend {
         }
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw TranslationEngineError.networkFailure("DeepL HTTP \(http.statusCode)")
+            let errText = GeminiEngine.extractAPIErrorMessage(from: data) ?? "HTTP \(http.statusCode)"
+            throw TranslationEngineError.apiError(provider: "DeepL", statusCode: http.statusCode, message: errText)
         }
 
         return try Self.parseResponse(

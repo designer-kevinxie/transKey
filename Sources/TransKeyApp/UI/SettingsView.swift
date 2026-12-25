@@ -363,8 +363,20 @@ private struct EnginesTabView: View {
                     Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
                         GridRow {
                             Text("API Key").font(.subheadline).frame(width: 96, alignment: .trailing)
-                            SecureField("粘贴你的 Google AI Studio API Key（AIza...）", text: $store.geminiAPIKey)
-                                .textFieldStyle(.roundedBorder)
+                            HStack(spacing: 6) {
+                                SecureField("粘贴你的 Google AI Studio API Key（AIza...）", text: $store.geminiAPIKey)
+                                    .textFieldStyle(.roundedBorder)
+                                Button("粘贴") {
+                                    if let pasted = NSPasteboard.general.string(forType: .string)?
+                                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                                       !pasted.isEmpty {
+                                        store.geminiAPIKey = pasted
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("从剪贴板一键粘贴 API Key（也支持 ⌘V）")
+                            }
                         }
                         GridRow {
                             Text("模型选择").font(.subheadline).frame(width: 96, alignment: .trailing)
@@ -473,8 +485,19 @@ private struct EnginesTabView: View {
                         }
                         GridRow {
                             Text("API Key").font(.subheadline).frame(width: 96, alignment: .trailing)
-                            SecureField("保存在 macOS 钥匙串中（本机 Ollama 可留空）", text: $store.openAIAPIKey)
-                                .textFieldStyle(.roundedBorder)
+                            HStack(spacing: 6) {
+                                SecureField("保存在 macOS 钥匙串中（本机 Ollama 可留空）", text: $store.openAIAPIKey)
+                                    .textFieldStyle(.roundedBorder)
+                                Button("粘贴") {
+                                    if let pasted = NSPasteboard.general.string(forType: .string)?
+                                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                                       !pasted.isEmpty {
+                                        store.openAIAPIKey = pasted
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }
                     }
                 }
@@ -490,8 +513,19 @@ private struct EnginesTabView: View {
                     Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
                         GridRow {
                             Text("DeepL Key").font(.subheadline).frame(width: 96, alignment: .trailing)
-                            SecureField("保存在 macOS 钥匙串中（Free Key 以 :fx 结尾）", text: $store.deepLAPIKey)
-                                .textFieldStyle(.roundedBorder)
+                            HStack(spacing: 6) {
+                                SecureField("保存在 macOS 钥匙串中（Free Key 以 :fx 结尾）", text: $store.deepLAPIKey)
+                                    .textFieldStyle(.roundedBorder)
+                                Button("粘贴") {
+                                    if let pasted = NSPasteboard.general.string(forType: .string)?
+                                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                                       !pasted.isEmpty {
+                                        store.deepLAPIKey = pasted
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }
                         GridRow {
                             Text("").frame(width: 96)
