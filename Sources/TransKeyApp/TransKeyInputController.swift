@@ -401,38 +401,73 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
 
     @MainActor
     private func resolveCaretRect(from client: (any IMKTextInput)?) -> NSRect {
-        var lineRect = NSRect.zero
+        let endIdx = max(0, engine.markedText.utf16.count - 1)
+        var lineRect: NSRect?
+
         if let client {
-            // 1. Prefer IMKTextInput.firstRect(forCharacterRange:actualRange:) — most accurate across
-            // Chrome, Electron, VS Code, Slack, Safari, Notes, and Terminal.
-            var actualRange = NSRange(location: 0, length: 0)
-            let primary = client.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: &actualRange)
-            if primary.origin != .zero || primary.size != .zero {
-                lineRect = primary
+            // 1. Query attributes(forCharacterIndex:lineHeightRectangle:) first (reliable in AppKit & Electron)
+            var attrStart = NSRect.zero
+            _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &attrStart)
+            if Self.isValidScreenRect(attrStart) {
+                lineRect = attrStart
             }
 
-            // 2. Fallback to attributes(forCharacterIndex:lineHeightRectangle:) if firstRect returned zero
-            if lineRect.origin == .zero && lineRect.size == .zero {
-                _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+            // 2. Fallback to firstRect(forCharacterRange:actualRange:)
+            if lineRect == nil {
+                var actual = NSRange(location: 0, length: 0)
+                let first = client.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: &actual)
+                if Self.isValidScreenRect(first) {
+                    lineRect = first
+                }
             }
-            if lineRect.origin == .zero && lineRect.size == .zero {
-                let idx = max(0, engine.markedText.utf16.count - 1)
-                _ = client.attributes(forCharacterIndex: idx, lineHeightRectangle: &lineRect)
+
+            // 3. Retry at end of marked text (some WebView/Chromium editors report only end-of-composition)
+            if lineRect == nil && endIdx > 0 {
+                var attrEnd = NSRect.zero
+                _ = client.attributes(forCharacterIndex: endIdx, lineHeightRectangle: &attrEnd)
+                if Self.isValidScreenRect(attrEnd) {
+                    lineRect = attrEnd
+                }
+            }
+            if lineRect == nil && endIdx > 0 {
+                var actual = NSRange(location: 0, length: 0)
+                let firstEnd = client.firstRect(forCharacterRange: NSRange(location: endIdx, length: 0), actualRange: &actual)
+                if Self.isValidScreenRect(firstEnd) {
+                    lineRect = firstEnd
+                }
             }
         }
 
-        if lineRect.origin == .zero && lineRect.size == .zero {
+        // 4. Bulletproof fallback if host app returns degenerate (0,0) coordinates: anchor cleanly near mouse cursor
+        var resolved = lineRect ?? {
             let mouse = NSEvent.mouseLocation
-            return NSRect(x: mouse.x, y: mouse.y - 26, width: 4, height: 24)
-        }
+            return NSRect(x: mouse.x, y: mouse.y - 26, width: 4, height: 22)
+        }()
 
         // Ensure generous line height so the panel never touches ascenders/descenders
-        if lineRect.height < 22 {
-            let delta = 22 - lineRect.height
-            lineRect.origin.y -= delta * 0.25
-            lineRect.size.height = 22
+        if resolved.height < 22 {
+            let delta = 22 - resolved.height
+            resolved.origin.y -= delta * 0.25
+            resolved.size.height = 22
         }
-        return lineRect
+        return resolved
+    }
+
+    /// Rejects degenerate `(0, 0, 0, h)` / NaN / off-screen rects returned by some Electron/Chromium fields.
+    @MainActor
+    private static func isValidScreenRect(_ rect: NSRect) -> Bool {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite else {
+            return false
+        }
+        // Reject exact/near-zero origin (bottom-left corner sentinel returned by apps without IME rect support)
+        if abs(rect.origin.x) < 2 && abs(rect.origin.y) < 2 {
+            return false
+        }
+        // Must lie within (or very close to) at least one connected display
+        return NSScreen.screens.contains { screen in
+            screen.frame.insetBy(dx: -40, dy: -40).contains(rect.origin)
+        }
     }
 
     private func convert(_ event: NSEvent) -> SessionKeyEvent {

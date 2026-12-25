@@ -102,42 +102,37 @@ final class CandidatePanelController {
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         let clearance: CGFloat = 10
-        let spaceBelow = caretRect.minY - visibleFrame.minY
-        let spaceAbove = visibleFrame.maxY - caretRect.maxY
+        let margin: CGFloat = 10
 
-        // Prefer placing strictly BELOW the text line; flip strictly ABOVE if room below is insufficient.
+        let belowY = caretRect.minY - height - clearance
+        let aboveY = caretRect.maxY + clearance
+
+        // Prefer placing strictly BELOW the text line; flip strictly ABOVE if below doesn't fit on screen.
         var originY: CGFloat
-        if spaceBelow >= height + clearance + 6 {
-            originY = caretRect.minY - height - clearance
-        } else if spaceAbove >= height + clearance + 6 {
-            originY = caretRect.maxY + clearance
-        } else if spaceBelow >= spaceAbove {
-            originY = max(visibleFrame.minY + 6, caretRect.minY - height - clearance)
+        if belowY >= visibleFrame.minY + margin {
+            originY = belowY
+        } else if aboveY + height <= visibleFrame.maxY - margin {
+            originY = aboveY
         } else {
-            originY = min(visibleFrame.maxY - height - 6, caretRect.maxY + clearance)
+            // Fallback: choose whichever side keeps more of the panel inside visibleFrame, clamped strictly on-screen
+            let spaceBelow = caretRect.minY - visibleFrame.minY
+            let spaceAbove = visibleFrame.maxY - caretRect.maxY
+            let rawY = spaceAbove >= spaceBelow ? aboveY : belowY
+            originY = min(max(rawY, visibleFrame.minY + margin), visibleFrame.maxY - height - margin)
         }
 
-        // Clamp horizontally within screen bounds
+        // Clamp horizontally strictly within screen bounds
         var originX = caretRect.minX
-        if originX + width > visibleFrame.maxX - 10 {
-            originX = visibleFrame.maxX - width - 10
+        if originX + width > visibleFrame.maxX - margin {
+            originX = visibleFrame.maxX - width - margin
         }
-        if originX < visibleFrame.minX + 10 {
-            originX = visibleFrame.minX + 10
-        }
-
-        // Final anti-occlusion guard: if clamping caused vertical overlap with the active text line,
-        // shift strictly above or below so the user's text is NEVER covered.
-        let textBand = caretRect.insetBy(dx: -4, dy: -4)
-        var frame = NSRect(x: originX, y: originY, width: width, height: height)
-        if frame.intersects(textBand) {
-            if spaceAbove >= spaceBelow {
-                frame.origin.y = caretRect.maxY + clearance
-            } else {
-                frame.origin.y = caretRect.minY - height - clearance
-            }
+        if originX < visibleFrame.minX + margin {
+            originX = visibleFrame.minX + margin
         }
 
-        panel.setFrame(frame, display: true)
+        // Always enforce on-screen bounds so the panel can never disappear off-screen
+        originY = min(max(originY, visibleFrame.minY + margin), visibleFrame.maxY - height - margin)
+
+        panel.setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: true)
     }
 }
