@@ -17,6 +17,7 @@ public actor TranslationRouter: TranslationServiceProtocol {
             self.backends = backends
         } else {
             self.backends = [
+                .gemini: GeminiEngine(),
                 .appleTranslation: AppleTranslationEngine(),
                 .appleIntelligence: AppleIntelligenceEngine(),
                 .openAICompatible: OpenAICompatibleEngine(),
@@ -123,28 +124,34 @@ public actor TranslationRouter: TranslationServiceProtocol {
         switch preferred {
         case .auto:
             var chain: [TranslationEngineKind] = []
-            // 1. If user explicitly configured an LLM (OpenAI / DeepSeek / Ollama), prioritize it for richest tone/multi-candidate quality
+            // 1. If user configured native Google Gemini API Key, prioritize it!
+            if configuration.isGeminiConfigured {
+                chain.append(.gemini)
+            }
+            // 2. If user explicitly configured an OpenAI-compatible LLM (OpenAI / DeepSeek / Ollama)
             if configuration.isOpenAIConfigured {
                 chain.append(.openAICompatible)
             }
-            // 2. If DeepL is configured, great accuracy + JA formality
+            // 3. If DeepL is configured, great accuracy + JA formality
             if configuration.isDeepLConfigured {
                 chain.append(.deepL)
             }
-            // 3. When user requests a specific tone (formal/casual/concise), try Apple Intelligence on-device LLM before plain NMT
+            // 4. When user requests a specific tone (formal/casual/concise), try Apple Intelligence on-device LLM before plain NMT
             if tone != .natural && AppleIntelligenceEngine.isAvailableOnThisMac {
                 chain.append(.appleIntelligence)
             }
-            // 4. Apple on-device offline Translation (instant if language pack is installed)
+            // 5. Apple on-device offline Translation (instant if language pack is installed)
             chain.append(.appleTranslation)
-            // 5. Apple Intelligence on-device LLM (if not already added)
+            // 6. Apple Intelligence on-device LLM (if not already added)
             if tone == .natural && AppleIntelligenceEngine.isAvailableOnThisMac {
                 chain.append(.appleIntelligence)
             }
-            // 6. Google Translate zero-config fast fallback so TransKey ALWAYS works out of the box!
+            // 7. Google Translate zero-config fast fallback so TransKey ALWAYS works out of the box!
             chain.append(.googleFast)
             return chain
 
+        case .gemini:
+            return [.gemini, .appleTranslation, .googleFast]
         case .appleTranslation:
             return [.appleTranslation, .googleFast]
         case .appleIntelligence:

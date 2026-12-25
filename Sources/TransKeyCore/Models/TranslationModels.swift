@@ -150,6 +150,7 @@ public enum TranslationTone: String, CaseIterable, Codable, Sendable, Identifiab
 /// Supported translation engine backends.
 public enum TranslationEngineKind: String, CaseIterable, Codable, Sendable, Identifiable {
     case auto = "auto"
+    case gemini = "gemini"
     case appleTranslation = "apple_translation"
     case appleIntelligence = "apple_intelligence"
     case openAICompatible = "openai_compatible"
@@ -161,6 +162,7 @@ public enum TranslationEngineKind: String, CaseIterable, Codable, Sendable, Iden
     public var displayName: String {
         switch self {
         case .auto: return "智能自动 (推荐)"
+        case .gemini: return "Google Gemini (AI Studio 原生)"
         case .appleTranslation: return "Apple 本地翻译 (离线)"
         case .appleIntelligence: return "Apple Intelligence (端侧 AI)"
         case .openAICompatible: return "OpenAI / DeepSeek / Ollama"
@@ -172,6 +174,7 @@ public enum TranslationEngineKind: String, CaseIterable, Codable, Sendable, Iden
     public var shortBadge: String {
         switch self {
         case .auto: return "Auto"
+        case .gemini: return "Gemini"
         case .appleTranslation: return "Apple 本地"
         case .appleIntelligence: return "Apple AI"
         case .openAICompatible: return "LLM"
@@ -182,10 +185,11 @@ public enum TranslationEngineKind: String, CaseIterable, Codable, Sendable, Iden
 
     public var subtitle: String {
         switch self {
-        case .auto: return "优先使用已配置的 AI/本地离线引擎，不可用时自动降级到免配置极速翻译"
+        case .auto: return "优先使用已配置的 Gemini / LLM / 本地离线引擎，不可用时自动降级到免配置极速翻译"
+        case .gemini: return "直连 Google Gemini 原生 Interactions API（store=false 不留存输入），极速输出 3 条风格候选与日语读音"
         case .appleTranslation: return "macOS 原生离线翻译，零网络延迟、完全隐私（需下载系统语言包）"
         case .appleIntelligence: return "macOS 端侧 FoundationModels 大模型，支持语气切换与多候选"
-        case .openAICompatible: return "支持 OpenAI、DeepSeek、Groq、Gemini、Ollama 本地模型，支持 3 候选 + 日语读音"
+        case .openAICompatible: return "支持 OpenAI、DeepSeek、Groq、Ollama 本地模型，支持 3 候选 + 日语读音"
         case .deepL: return "支持 DeepL Free / Pro API，自动映射正式/口语敬语"
         case .googleFast: return "开箱即用，无需 API Key，响应快，自动提供日语罗马音读音"
         }
@@ -361,7 +365,7 @@ public struct OpenAIProviderPreset: Identifiable, Sendable {
             id: "gemini",
             name: "Google Gemini (OpenAI 兼容)",
             baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
-            defaultModel: "gemini-2.5-flash",
+            defaultModel: "gemini-3.5-flash-lite",
             requiresAPIKey: true
         ),
         OpenAIProviderPreset(

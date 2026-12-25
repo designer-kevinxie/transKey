@@ -11,6 +11,8 @@ public struct TransKeyConfiguration: Sendable, Equatable {
     public var showJapaneseReading: Bool
     public var fuzzyPinyinEnabled: Bool
     public var smartPunctuationEnabled: Bool
+    public var geminiAPIKey: String
+    public var geminiModel: String
     public var openAIBaseURL: String
     public var openAIModel: String
     public var openAIAPIKey: String
@@ -27,6 +29,8 @@ public struct TransKeyConfiguration: Sendable, Equatable {
         showJapaneseReading: Bool = true,
         fuzzyPinyinEnabled: Bool = false,
         smartPunctuationEnabled: Bool = true,
+        geminiAPIKey: String = "",
+        geminiModel: String = "gemini-3.5-flash-lite",
         openAIBaseURL: String = "https://api.openai.com/v1",
         openAIModel: String = "gpt-4.1-mini",
         openAIAPIKey: String = "",
@@ -42,12 +46,18 @@ public struct TransKeyConfiguration: Sendable, Equatable {
         self.showJapaneseReading = showJapaneseReading
         self.fuzzyPinyinEnabled = fuzzyPinyinEnabled
         self.smartPunctuationEnabled = smartPunctuationEnabled
+        self.geminiAPIKey = geminiAPIKey
+        self.geminiModel = geminiModel
         self.openAIBaseURL = openAIBaseURL
         self.openAIModel = openAIModel
         self.openAIAPIKey = openAIAPIKey
         self.deepLAPIKey = deepLAPIKey
         self.deepLUseProEndpoint = deepLUseProEndpoint
         self.glossary = glossary
+    }
+
+    public var isGeminiConfigured: Bool {
+        !geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public var isOpenAIConfigured: Bool {
@@ -83,11 +93,13 @@ public final class SettingsStore {
         static let showJapaneseReading = "tk.showJapaneseReading"
         static let fuzzyPinyin = "tk.fuzzyPinyin"
         static let smartPunctuation = "tk.smartPunctuation"
+        static let geminiModel = "tk.geminiModel"
         static let openAIBaseURL = "tk.openAIBaseURL"
         static let openAIModel = "tk.openAIModel"
         static let deepLUsePro = "tk.deepLUsePro"
         static let glossary = "tk.glossary"
         static let history = "tk.history"
+        static let geminiKeychainKey = "gemini_api_key"
         static let openAIKeychainKey = "openai_api_key"
         static let deepLKeychainKey = "deepl_api_key"
     }
@@ -122,6 +134,18 @@ public final class SettingsStore {
 
     public var smartPunctuationEnabled: Bool {
         didSet { defaults.set(smartPunctuationEnabled, forKey: Keys.smartPunctuation) }
+    }
+
+    public var geminiModel: String {
+        didSet { defaults.set(geminiModel, forKey: Keys.geminiModel) }
+    }
+
+    public var geminiAPIKey: String {
+        didSet {
+            if useKeychain {
+                KeychainHelper.save(key: Keys.geminiKeychainKey, value: geminiAPIKey)
+            }
+        }
     }
 
     public var openAIBaseURL: String {
@@ -183,14 +207,17 @@ public final class SettingsStore {
         self.showJapaneseReading = defaults.object(forKey: Keys.showJapaneseReading) as? Bool ?? true
         self.fuzzyPinyinEnabled = defaults.object(forKey: Keys.fuzzyPinyin) as? Bool ?? false
         self.smartPunctuationEnabled = defaults.object(forKey: Keys.smartPunctuation) as? Bool ?? true
+        self.geminiModel = defaults.string(forKey: Keys.geminiModel) ?? "gemini-3.5-flash-lite"
         self.openAIBaseURL = defaults.string(forKey: Keys.openAIBaseURL) ?? "https://api.openai.com/v1"
         self.openAIModel = defaults.string(forKey: Keys.openAIModel) ?? "gpt-4.1-mini"
         self.deepLUseProEndpoint = defaults.object(forKey: Keys.deepLUsePro) as? Bool ?? false
 
         if useKeychain {
+            self.geminiAPIKey = KeychainHelper.load(key: Keys.geminiKeychainKey)
             self.openAIAPIKey = KeychainHelper.load(key: Keys.openAIKeychainKey)
             self.deepLAPIKey = KeychainHelper.load(key: Keys.deepLKeychainKey)
         } else {
+            self.geminiAPIKey = ""
             self.openAIAPIKey = ""
             self.deepLAPIKey = ""
         }
@@ -223,6 +250,8 @@ public final class SettingsStore {
             showJapaneseReading: showJapaneseReading,
             fuzzyPinyinEnabled: fuzzyPinyinEnabled,
             smartPunctuationEnabled: smartPunctuationEnabled,
+            geminiAPIKey: geminiAPIKey,
+            geminiModel: geminiModel,
             openAIBaseURL: openAIBaseURL,
             openAIModel: openAIModel,
             openAIAPIKey: openAIAPIKey,

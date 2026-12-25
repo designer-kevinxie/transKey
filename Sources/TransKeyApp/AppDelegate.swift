@@ -18,9 +18,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = PinyinLexicon.shared
         }
 
-        // If user explicitly launched the app bundle from Finder or CLI `--settings`, open Settings window.
-        if CommandLine.arguments.contains("--settings") || CommandLine.arguments.contains("--playground") {
-            SettingsWindowController.shared.showWindow()
+        // If user explicitly launched the app bundle from Finder or CLI flags, open Settings window.
+        if CommandLine.arguments.contains("--engines") {
+            SettingsWindowController.shared.showWindow(initialTab: .engines)
+        } else if CommandLine.arguments.contains("--settings") || CommandLine.arguments.contains("--playground") {
+            SettingsWindowController.shared.showWindow(initialTab: .playground)
         }
     }
 

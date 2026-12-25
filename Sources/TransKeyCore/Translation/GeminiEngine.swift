@@ -1,0 +1,222 @@
+import Foundation
+
+/// Supported native Google Gemini models for TransKey translation.
+public struct GeminiModelOption: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let thinkingLevel: String
+
+    public static let options: [GeminiModelOption] = [
+        GeminiModelOption(
+            id: "gemini-3.5-flash-lite",
+            label: "gemini-3.5-flash-lite（极速低延迟 · 推荐）",
+            thinkingLevel: "minimal"
+        ),
+        GeminiModelOption(
+            id: "gemini-helium",
+            label: "gemini-helium（均衡流畅 · 日常默认）",
+            thinkingLevel: "minimal"
+        ),
+        GeminiModelOption(
+            id: "gemini-4-neon",
+            label: "gemini-4-neon（旗舰语义 · 付费层）",
+            thinkingLevel: "low"
+        )
+    ]
+
+    public static func recommendedThinkingLevel(for model: String) -> String {
+        let lower = model.lowercased()
+        if lower.contains("flash-lite") || lower.contains("helium") {
+            return "minimal"
+        }
+        return "low"
+    }
+}
+
+/// Native Google Gemini API backend using the stable Interactions API (`POST /v1/interactions`).
+/// Sets `store: false` so typed text is not retained server-side, and uses minimal/low thinking
+/// for ultra-fast IME latency with 2–3 tone-aware candidates and Japanese reading hints.
+public struct GeminiEngine: TranslationBackend {
+    public let kind: TranslationEngineKind = .gemini
+    private let session: URLSession
+
+    public init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    public func translate(_ request: TranslationRequest) async throws -> [TranslationCandidate] {
+        let cfg = request.configuration
+        let apiKey = cfg.geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            throw TranslationEngineError.notConfigured("尚未配置 Google Gemini API Key")
+        }
+
+        let model = cfg.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "gemini-3.5-flash-lite"
+            : cfg.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let url = URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!
+        let urlRequest = try Self.buildURLRequest(
+            url: url,
+            apiKey: apiKey,
+            model: model,
+            request: request
+        )
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: urlRequest)
+        } catch is CancellationError {
+            throw TranslationEngineError.cancelled
+        } catch {
+            throw TranslationEngineError.networkFailure(error.localizedDescription)
+        }
+
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let errText = Self.extractAPIErrorMessage(from: data) ?? "HTTP \(http.statusCode)"
+            throw TranslationEngineError.networkFailure("Gemini HTTP \(http.statusCode): \(errText)")
+        }
+
+        return try Self.parseInteractionsResponse(
+            data: data,
+            targetLanguage: request.targetLanguage,
+            showReading: cfg.showJapaneseReading,
+            defaultStyle: request.tone.shortLabel
+        )
+    }
+
+    public static func buildURLRequest(
+        url: URL,
+        apiKey: String,
+        model: String,
+        request: TranslationRequest
+    ) throws -> URLRequest {
+        let targetName = request.targetLanguage == .english ? "English" : "Japanese"
+        let toneDesc = request.tone.promptInstruction(for: request.targetLanguage)
+        let glossaryRules = GlossaryProcessor.promptRules(
+            for: request.text,
+            glossary: request.configuration.glossary,
+            target: request.targetLanguage
+        )
+        let readingHint = request.targetLanguage == .japanese
+            ? "For Japanese, include natural hiragana reading (or romaji if appropriate) in \"reading\"."
+            : "Leave \"reading\" as an empty string."
+
+        let systemInstruction = """
+        You are TransKey, an ultra-fast macOS input method translator.
+        Translate the user's input into \(targetName).
+        Primary tone: \(toneDesc)\(glossaryRules)
+        Output ONLY valid JSON (no markdown code fences) matching:
+        {"candidates":[{"text":"...","reading":"...","style":"\(request.tone.shortLabel)"},{"text":"...","reading":"...","style":"备选 1"},{"text":"...","reading":"...","style":"备选 2"}]}
+        Provide 2 to 3 distinct, idiomatic candidates (first matching the requested tone strictly, followed by subtle stylistic alternatives).
+        \(readingHint)
+        Preserve inline code identifiers, URLs, product names, and numbers accurately.
+        """
+
+        let thinkingLevel = GeminiModelOption.recommendedThinkingLevel(for: model)
+        let payload: [String: Any] = [
+            "model": model,
+            "system_instruction": systemInstruction,
+            "input": request.text,
+            "store": false,
+            "generation_config": [
+                "thinking_level": thinkingLevel
+            ],
+            "response_format": [
+                "type": "json_object"
+            ]
+        ]
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = 10
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        urlRequest.setValue("2026-05-20", forHTTPHeaderField: "Api-Revision")
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        return urlRequest
+    }
+
+    /// Parses Gemini Interactions API response (`steps` with `model_output` content blocks,
+    /// plus defensive support for `outputs` / `output_text`).
+    public static func parseInteractionsResponse(
+        data: Data,
+        targetLanguage: TargetLanguage,
+        showReading: Bool,
+        defaultStyle: String
+    ) throws -> [TranslationCandidate] {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw TranslationEngineError.invalidResponse("Gemini 返回不是有效的 JSON")
+        }
+
+        let extractedText = extractOutputText(from: root)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !extractedText.isEmpty else {
+            throw TranslationEngineError.invalidResponse("Gemini 返回译文为空")
+        }
+
+        if let structured = OpenAICompatibleEngine.parseStructuredCandidates(
+            from: extractedText,
+            targetLanguage: targetLanguage,
+            showReading: showReading,
+            defaultStyle: defaultStyle
+        ), !structured.isEmpty {
+            return structured
+        }
+
+        let cleaned = extractedText
+            .replacingOccurrences(of: "```json", with: "")
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let reading = (targetLanguage == .japanese && showReading)
+            ? JapaneseReadingHelper.romaji(for: cleaned)
+            : nil
+        return [TranslationCandidate(text: cleaned, reading: reading, styleLabel: defaultStyle)]
+    }
+
+    private static func extractOutputText(from root: [String: Any]) -> String? {
+        // 1. Standard Interactions API `steps` schema: collect trailing `model_output` text parts
+        if let steps = root["steps"] as? [[String: Any]] {
+            var chunks: [String] = []
+            for step in steps {
+                guard (step["type"] as? String) == "model_output" else { continue }
+                if let content = step["content"] as? [[String: Any]] {
+                    for part in content {
+                        if let text = part["text"] as? String, !text.isEmpty {
+                            chunks.append(text)
+                        }
+                    }
+                } else if let text = step["text"] as? String, !text.isEmpty {
+                    chunks.append(text)
+                }
+            }
+            if !chunks.isEmpty {
+                return chunks.joined()
+            }
+        }
+
+        // 2. Fallback for `output_text` or legacy `outputs` array
+        if let direct = root["output_text"] as? String, !direct.isEmpty {
+            return direct
+        }
+        if let outputs = root["outputs"] as? [[String: Any]] {
+            let texts = outputs.compactMap { $0["text"] as? String }.filter { !$0.isEmpty }
+            if !texts.isEmpty {
+                return texts.joined()
+            }
+        }
+        return nil
+    }
+
+    private static func extractAPIErrorMessage(from data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return String(data: data, encoding: .utf8).map { String($0.prefix(160)) }
+        }
+        if let err = root["error"] as? [String: Any], let msg = err["message"] as? String {
+            return msg
+        }
+        if let msg = root["message"] as? String {
+            return msg
+        }
+        return nil
+    }
+}

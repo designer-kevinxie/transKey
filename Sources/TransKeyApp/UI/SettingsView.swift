@@ -24,7 +24,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
     @Bindable var store: SettingsStore
-    @State private var selectedTab: SettingsTab = .playground
+    @State private var selectedTab: SettingsTab
+
+    init(store: SettingsStore, initialTab: SettingsTab = .playground) {
+        self.store = store
+        self._selectedTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -288,6 +293,9 @@ private struct PlaygroundTabView: View {
 private struct EnginesTabView: View {
     @Bindable var store: SettingsStore
     @State private var cacheCleared = false
+    @State private var isTestingGemini = false
+    @State private var geminiTestMessage: String?
+    @State private var geminiTestSucceeded: Bool?
 
     var body: some View {
         ScrollView {
@@ -334,6 +342,98 @@ private struct EnginesTabView: View {
                 .padding(14)
                 .background(Color.primary.opacity(0.035))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                // Google Gemini Native (AI Studio)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Google Gemini（AI Studio 原生 · 推荐）", systemImage: "sparkles")
+                            .font(.headline)
+                        Spacer()
+                        if store.snapshot.isGeminiConfigured {
+                            Label("已存 macOS 钥匙串", systemImage: "lock.shield.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    Text("直连最新 Gemini Interactions API（v1），默认开启 store=false 不留存输入记录；支持 3 条风格候选与日语读音。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                        GridRow {
+                            Text("API Key").font(.subheadline).frame(width: 96, alignment: .trailing)
+                            SecureField("粘贴你的 Google AI Studio API Key（AIza...）", text: $store.geminiAPIKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        GridRow {
+                            Text("模型选择").font(.subheadline).frame(width: 96, alignment: .trailing)
+                            HStack(spacing: 6) {
+                                TextField("gemini-3.5-flash-lite", text: $store.geminiModel)
+                                    .textFieldStyle(.roundedBorder)
+                                Menu("快速切换") {
+                                    ForEach(GeminiModelOption.options) { opt in
+                                        Button(opt.label) {
+                                            store.geminiModel = opt.id
+                                        }
+                                    }
+                                }
+                                .frame(width: 92)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            testGeminiConnection()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isTestingGemini {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "bolt.horizontal.circle")
+                                }
+                                Text("测试连接")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isTestingGemini || !store.snapshot.isGeminiConfigured)
+
+                        if store.preferredEngine != .gemini && store.snapshot.isGeminiConfigured {
+                            Button("设为首选引擎") {
+                                store.preferredEngine = .gemini
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Spacer()
+
+                        Link("获取 AI Studio API Key ↗", destination: URL(string: "https://aistudio.google.com/apikey")!)
+                            .font(.caption)
+                    }
+
+                    if let geminiTestMessage {
+                        let ok = geminiTestSucceeded == true
+                        HStack(spacing: 6) {
+                            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(ok ? Color.green : Color.orange)
+                            Text(geminiTestMessage)
+                                .font(.caption)
+                                .foregroundStyle(ok ? Color.primary : Color.orange)
+                                .textSelection(.enabled)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(14)
+                .background(Color.accentColor.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.2), lineWidth: 0.75)
+                )
 
                 // Apple Offline Translation Language Pack Manager
                 AppleLanguagePackManagerView()
@@ -404,6 +504,42 @@ private struct EnginesTabView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .padding(22)
+        }
+    }
+
+    private func testGeminiConnection() {
+        isTestingGemini = true
+        geminiTestMessage = nil
+        geminiTestSucceeded = nil
+        let cfg = store.snapshot
+        let start = ContinuousClock.now
+
+        Task {
+            do {
+                let engine = GeminiEngine()
+                let req = TranslationRequest(
+                    text: "明天下午三点开会",
+                    sourceLanguage: .chineseSimplified,
+                    targetLanguage: .japanese,
+                    tone: .natural,
+                    configuration: cfg
+                )
+                let candidates = try await engine.translate(req)
+                let elapsed = ContinuousClock.now - start
+                let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+                let preview = candidates.first?.text ?? ""
+                await MainActor.run {
+                    isTestingGemini = false
+                    geminiTestSucceeded = true
+                    geminiTestMessage = "连接成功（\(max(1, ms))ms · \(candidates.count) 条候选）：\(preview)"
+                }
+            } catch {
+                await MainActor.run {
+                    isTestingGemini = false
+                    geminiTestSucceeded = false
+                    geminiTestMessage = error.localizedDescription
+                }
+            }
         }
     }
 }

@@ -14,12 +14,13 @@
   - **`Shift + Tab`**：循环切换翻译语气（**自然 → 正式/敬语 → 口语 → 简洁**）
   - **`⌘1` / `⌘2` / `⌘3`** 或 **`↑` / `↓`**：选择多条 AI 译文候选
   - **轻按 `Shift` 或 `⌥Space`**：在「中文拼音」与「直接输入翻译（如 EN → JA）」间秒切
-- **5 大可插拔翻译引擎 + 智能自动降级 + LRU 内存缓存**：
-  1. **Apple 原生离线翻译 (`Translation.framework`)**：macOS 26+ 后台离线翻译，零延迟、完全本地隐私；偏好设置内置一键检查与下载系统语言包。
-  2. **Apple Intelligence 端侧大模型 (`FoundationModels`)**：支持在 Apple Silicon Mac 上 100% 离线进行语气控制与多候选翻译。
-  3. **OpenAI 兼容大模型**：一键预设 **OpenAI / DeepSeek / Google Gemini / Groq / 本机 Ollama**，输出 2–3 条风格候选及日语读音，API Key 安全存储在 macOS Keychain。
-  4. **DeepL API (Free / Pro)**：自动将 TransKey 语气映射到 DeepL 日语敬语/口语参数。
-  5. **Google 极速翻译（免配置兜底）**：无需任何 API Key 即可开箱即用，并自动提取日语罗马音读音。
+- **6 大可插拔翻译引擎 + 智能自动降级 + LRU 内存缓存**：
+  1. **Google Gemini（AI Studio 原生 Interactions API）**：直连最新 `POST /v1/interactions`（默认 `gemini-3.5-flash-lite`，可选 `gemini-helium` / `gemini-4-neon`），强制开启 `store=false` 保护输入隐私，输出 3 条风格候选与日语读音，API Key 加密存 macOS Keychain。
+  2. **Apple 原生离线翻译 (`Translation.framework`)**：macOS 26+ 后台离线翻译，零延迟、完全本地隐私；偏好设置内置一键检查与下载系统语言包。
+  3. **Apple Intelligence 端侧大模型 (`FoundationModels`)**：支持在 Apple Silicon Mac 上 100% 离线进行语气控制与多候选翻译。
+  4. **OpenAI 兼容大模型**：一键预设 **OpenAI / DeepSeek / Groq / 本机 Ollama**，输出 2–3 条风格候选及日语读音，API Key 安全存储在 macOS Keychain。
+  5. **DeepL API (Free / Pro)**：自动将 TransKey 语气映射到 DeepL 日语敬语/口语参数。
+  6. **Google 极速翻译（免配置兜底）**：无需任何 API Key 即可开箱即用，并自动提取日语罗马音读音。
 - **日语读音提示**：日语译文下方自动展示平假名 / 罗马音读音，发出前一眼确认无误。
 - **专业术语锁定词库 & 历史记录**：锁定产品名、团队黑话、技术术语（如 `需求评审 → PRD review / 仕様レビュー`），所有引擎通用。
 - **原生毛玻璃悬浮窗 (Non-Activating HUD)**：精准跟随光标定位，多显示器与全屏应用自动避让边缘，绝不抢占当前窗口焦点。

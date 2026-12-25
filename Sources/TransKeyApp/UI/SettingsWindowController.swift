@@ -8,14 +8,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
 
-    func showWindow() {
+    func showWindow(initialTab: SettingsTab = .playground) {
         if let window {
+            window.contentViewController = NSHostingController(
+                rootView: SettingsView(store: SettingsStore.shared, initialTab: initialTab)
+            )
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
-        let contentView = SettingsView(store: SettingsStore.shared)
+        let contentView = SettingsView(store: SettingsStore.shared, initialTab: initialTab)
         let hostingController = NSHostingController(rootView: contentView)
 
         let win = NSWindow(

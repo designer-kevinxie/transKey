@@ -135,4 +135,87 @@ struct TranslationEngineTests {
         #expect(second.fromCache == true)
         #expect(await counter.googleCalls == 1)
     }
+
+    @Test("Gemini native Interactions API request sets privacy store=false, Api-Revision, and thinking_level")
+    func geminiRequestPayload() throws {
+        let cfg = TransKeyConfiguration(geminiAPIKey: "AIzaTestKey", geminiModel: "gemini-3.5-flash-lite")
+        let req = TranslationRequest(
+            text: "明天下午开会",
+            sourceLanguage: .chineseSimplified,
+            targetLanguage: .japanese,
+            tone: .formal,
+            configuration: cfg
+        )
+        let urlRequest = try GeminiEngine.buildURLRequest(
+            url: URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!,
+            apiKey: "AIzaTestKey",
+            model: "gemini-3.5-flash-lite",
+            request: req
+        )
+
+        #expect(urlRequest.value(forHTTPHeaderField: "x-goog-api-key") == "AIzaTestKey")
+        #expect(urlRequest.value(forHTTPHeaderField: "Api-Revision") == "2026-05-20")
+
+        let json = try JSONSerialization.jsonObject(with: try #require(urlRequest.httpBody)) as? [String: Any]
+        #expect(json?["model"] as? String == "gemini-3.5-flash-lite")
+        #expect(json?["store"] as? Bool == false)
+        let genCfg = json?["generation_config"] as? [String: Any]
+        #expect(genCfg?["thinking_level"] as? String == "minimal")
+        #expect(genCfg?["temperature"] == nil)
+    }
+
+    @Test("Gemini Interactions API parser extracts multi-candidate translations from model_output steps")
+    func geminiResponseParsing() throws {
+        let json = """
+        {
+          "id": "int_123",
+          "status": "completed",
+          "steps": [
+            {"type": "thought", "signature": "sig"},
+            {
+              "type": "model_output",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "{\\"candidates\\":[{\\"text\\":\\"明日の午後3時に会議を予定しております。\\",\\"reading\\":\\"あしたの ごご3じに かいぎを よていしております。\\",\\"style\\":\\"敬语\\"},{\\"text\\":\\"明日の午後3時に会議があります。\\",\\"reading\\":\\"あしたの ごご3じに かいぎが あります。\\",\\"style\\":\\"自然\\"}]}"
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let candidates = try GeminiEngine.parseInteractionsResponse(
+            data: Data(json.utf8),
+            targetLanguage: .japanese,
+            showReading: true,
+            defaultStyle: "敬语"
+        )
+        #expect(candidates.count == 2)
+        #expect(candidates[0].text == "明日の午後3時に会議を予定しております。")
+        #expect(candidates[0].reading == "あしたの ごご3じに かいぎを よていしております。")
+        #expect(candidates[0].styleLabel == "敬语")
+        #expect(candidates[1].styleLabel == "自然")
+    }
+
+    @Test("Router prioritizes Gemini automatically when Gemini API Key is configured")
+    func routerPrioritizesGeminiInAutoMode() async throws {
+        let geminiStub = StubBackend(kind: .gemini) { _ in
+            [TranslationCandidate(text: "Meeting tomorrow at 3 PM.", styleLabel: "自然")]
+        }
+        let googleStub = StubBackend(kind: .googleFast) { _ in
+            [TranslationCandidate(text: "Fallback Google")]
+        }
+
+        let router = TranslationRouter(
+            cache: TranslationCache(),
+            backends: [
+                .gemini: geminiStub,
+                .googleFast: googleStub
+            ]
+        )
+        let cfg = TransKeyConfiguration(preferredEngine: .auto, geminiAPIKey: "AIzaConfiguredKey")
+        let result = try await router.translate(text: "明天下午三点开会", target: .english, tone: .natural, configuration: cfg)
+        #expect(result.engineUsed == .gemini)
+        #expect(result.candidates.first?.text == "Meeting tomorrow at 3 PM.")
+    }
 }
