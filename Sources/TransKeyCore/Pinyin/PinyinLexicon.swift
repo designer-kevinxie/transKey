@@ -374,6 +374,58 @@ public final class PinyinLexicon: @unchecked Sendable {
         return userBigrams.count
     }
 
+    /// Exports an immutable snapshot of all learned entries & bigrams for JSON backup.
+    public func exportMemorySnapshot() -> UserMemorySnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return makeSnapshotLocked()
+    }
+
+    /// Merges a restored backup snapshot into current user memory (keeping max counts & pinned flags).
+    @discardableResult
+    public func mergeMemorySnapshot(_ incoming: UserMemorySnapshot) -> Int {
+        lock.lock()
+        var mergedCount = 0
+        for item in incoming.entries {
+            let normPy = Self.normalizePinyin(item.pinyin)
+            let normTxt = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normPy.isEmpty, !normTxt.isEmpty else { continue }
+            let key = "\(normPy)\t\(normTxt)"
+            if var existing = userEntries[key] {
+                existing.count = max(existing.count, item.count)
+                existing.lastUsedAt = max(existing.lastUsedAt, item.lastUsedAt)
+                existing.isPinned = existing.isPinned || item.isPinned
+                userEntries[key] = existing
+            } else {
+                userEntries[key] = UserMemoryEntry(
+                    pinyin: normPy,
+                    text: normTxt,
+                    count: max(1, item.count),
+                    lastUsedAt: item.lastUsedAt,
+                    isPinned: item.isPinned
+                )
+            }
+            mergedCount += 1
+        }
+        for bg in incoming.bigrams {
+            let bgKey = "\(bg.previousText)\t\(bg.nextPinyin)\t\(bg.nextText)"
+            if var existing = userBigrams[bgKey] {
+                existing.count = max(existing.count, bg.count)
+                existing.lastUsedAt = max(existing.lastUsedAt, bg.lastUsedAt)
+                userBigrams[bgKey] = existing
+            } else {
+                userBigrams[bgKey] = bg
+            }
+        }
+        rebuildUserIndexesLocked()
+        let snapshot = makeSnapshotLocked()
+        lock.unlock()
+
+        persistSnapshotAsync(snapshot)
+        notifyMemoryChanged()
+        return mergedCount
+    }
+
     /// Loads persisted memory from disk (synchronously on init/test reload).
     public func loadUserMemory() {
         guard let url = memoryFileURL else { return }

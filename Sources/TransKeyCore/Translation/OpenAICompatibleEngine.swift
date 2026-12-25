@@ -32,8 +32,8 @@ public struct OpenAICompatibleEngine: TranslationBackend {
         )
 
         let readingHint = request.targetLanguage == .japanese
-            ? "For Japanese, include natural hiragana/furigana or romaji reading in \"reading\"."
-            : "Leave \"reading\" as an empty string."
+            ? "For Japanese, include natural hiragana reading in \"reading\", and a brief 6-12 Chinese-character tone/back-translation check in \"nuance\" (e.g. \"敬语委婉：请求确认时间\")."
+            : "Leave \"reading\" and \"nuance\" as empty strings."
 
         let systemPrompt = """
         You are TransKey, a high-precision macOS input method translator.
@@ -45,7 +45,7 @@ public struct OpenAICompatibleEngine: TranslationBackend {
         - \(readingHint)
         - Preserve code identifiers, URLs, product names, and numbers accurately.
         - Return strictly valid JSON (no markdown fences) matching:
-        {"candidates":[{"text":"...","reading":"...","style":"\(request.tone.shortLabel)"},{"text":"...","reading":"...","style":"备选 1"},{"text":"...","reading":"...","style":"备选 2"}]}
+        {"candidates":[{"text":"...","reading":"...","style":"\(request.tone.shortLabel)","nuance":"..."},{"text":"...","reading":"...","style":"备选 1","nuance":"..."},{"text":"...","reading":"...","style":"备选 2","nuance":"..."}]}
         """
 
         let body: [String: Any] = [
@@ -86,6 +86,7 @@ public struct OpenAICompatibleEngine: TranslationBackend {
             data: data,
             targetLanguage: request.targetLanguage,
             showReading: cfg.showJapaneseReading,
+            showNuance: cfg.showJapaneseNuanceHint,
             defaultStyle: request.tone.shortLabel
         )
     }
@@ -94,6 +95,7 @@ public struct OpenAICompatibleEngine: TranslationBackend {
         data: Data,
         targetLanguage: TargetLanguage,
         showReading: Bool,
+        showNuance: Bool = true,
         defaultStyle: String
     ) throws -> [TranslationCandidate] {
         struct ChatResponse: Decodable {
@@ -116,6 +118,7 @@ public struct OpenAICompatibleEngine: TranslationBackend {
             from: content,
             targetLanguage: targetLanguage,
             showReading: showReading,
+            showNuance: showNuance,
             defaultStyle: defaultStyle
         ), !structured.isEmpty {
             return structured
@@ -134,6 +137,7 @@ public struct OpenAICompatibleEngine: TranslationBackend {
         from rawText: String,
         targetLanguage: TargetLanguage,
         showReading: Bool,
+        showNuance: Bool = true,
         defaultStyle: String
     ) -> [TranslationCandidate]? {
         struct Payload: Decodable {
@@ -141,6 +145,7 @@ public struct OpenAICompatibleEngine: TranslationBackend {
                 let text: String
                 let reading: String?
                 let style: String?
+                let nuance: String?
             }
             let candidates: [Item]
         }
@@ -178,12 +183,17 @@ public struct OpenAICompatibleEngine: TranslationBackend {
             if !showReading {
                 reading = nil
             }
+            var nuance = item.nuance?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if nuance?.isEmpty == true || !showNuance || targetLanguage != .japanese {
+                nuance = nil
+            }
             let style = item.style?.trimmingCharacters(in: .whitespacesAndNewlines)
             results.append(
                 TranslationCandidate(
                     text: trimmed,
                     reading: reading,
-                    styleLabel: (style?.isEmpty == false) ? style : defaultStyle
+                    styleLabel: (style?.isEmpty == false) ? style : defaultStyle,
+                    nuanceNote: nuance
                 )
             )
             if results.count >= 3 { break }

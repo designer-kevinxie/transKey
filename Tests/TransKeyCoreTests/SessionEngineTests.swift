@@ -238,6 +238,130 @@ struct SessionEngineTests {
         #expect(!learnedTexts.contains("开"))
     }
 
+    @Test("Inline English words like React and github compose seamlessly inside Chinese sentences")
+    func mixedChineseEnglishComposition() {
+        let session = makeSession()
+
+        // Type `zhege` -> Space -> `React` -> Space -> `xiangmu` -> Shift+Return
+        typeASCII("zhege", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        typeASCII("React", into: session)
+        #expect(session.hud.isInlineEnglishActive == true)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        #expect(session.hud.isInlineEnglishActive == false)
+        typeASCII("xiangmu", into: session)
+
+        let commit = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.returnKey, modifiers: [.shift]))
+        #expect(commit == .commit(text: "这个React 项目", historyRecord: nil))
+
+        // Non-Pinyin lowercase English word `github` inside Chinese sentence
+        typeASCII("zhege", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        typeASCII("github", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        typeASCII("cangku", into: session)
+
+        let commit2 = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.returnKey, modifiers: [.shift]))
+        #expect(commit2 == .commit(text: "这个github仓库", historyRecord: nil))
+    }
+
+    @Test("Backspacing across a 2-char word preserves earlier valid segments in memory")
+    func exactBackspaceSpanPreservesEarlierSegments() {
+        let lex = PinyinLexicon(userDictURL: nil, persistToDisk: false)
+        lex.loadFromTSV("""
+        ming tian\t明天\t180000
+        xia wu\t下午\t170000
+        """)
+        let config = TransKeyConfiguration(autoLiveTranslate: false, inputMemoryEnabled: true)
+        let session = TransKeySessionEngine(
+            pinyinEngine: PinyinEngine(lexicon: lex),
+            translator: MockTranslator(),
+            configProvider: { config }
+        )
+
+        // Accept `明天`, then accept `下午`, then press Backspace TWICE to remove `下午` cleanly
+        typeASCII("mingtian", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        typeASCII("xiawu", into: session)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        #expect(session.markedText == "明天下午")
+
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.backspace))
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.backspace))
+        #expect(session.markedText == "明天")
+
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.returnKey, modifiers: [.shift]))
+        let learned = lex.allMemoryEntries().map(\.text)
+        #expect(learned.contains("明天"))
+        #expect(!learned.contains("下午"))
+    }
+
+    @Test("Anti-flicker keeps previous translation visible while refreshing and Cmd+R retries failed requests")
+    func antiFlickerAndCmdRRetry() async throws {
+        actor FlakyTranslator: TranslationServiceProtocol {
+            var shouldFail = false
+            func setFail(_ v: Bool) { shouldFail = v }
+            func translate(
+                text: String,
+                target: TargetLanguage,
+                tone: TranslationTone,
+                configuration: TransKeyConfiguration
+            ) async throws -> TranslationResult {
+                if shouldFail {
+                    throw TranslationEngineError.networkFailure("temporary timeout")
+                }
+                return TranslationResult(
+                    sourceText: text,
+                    detectedSource: .chineseSimplified,
+                    targetLanguage: target,
+                    tone: tone,
+                    candidates: [TranslationCandidate(text: "[EN] \(text)")],
+                    engineUsed: .gemini,
+                    latencyMs: 25
+                )
+            }
+        }
+
+        let flaky = FlakyTranslator()
+        let config = TransKeyConfiguration(autoLiveTranslate: true, liveTranslateDebounceMs: 80)
+        let session = TransKeySessionEngine(
+            pinyinEngine: PinyinEngine(),
+            translator: flaky,
+            configProvider: { config }
+        )
+
+        typeASCII("nihao", into: session)
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(session.hud.lastCompletedResult?.candidates.first?.text == "[EN] 你好")
+
+        // Next keystroke enters translating state, yet `lastCompletedResult` stays intact (anti-flicker!)
+        _ = session.handleKeyEvent(SessionKeyEvent(keyCode: MacKeyCode.space, characters: " "))
+        typeASCII("ma", into: session)
+        #expect(session.hud.isRefreshing == true)
+        #expect(session.hud.lastCompletedResult?.candidates.first?.text == "[EN] 你好")
+
+        // Simulate transient failure, then press Cmd+R to recover
+        await flaky.setFail(true)
+        try await Task.sleep(for: .milliseconds(160))
+        if case .error = session.hud.translationState {
+            // Expected error state
+        } else {
+            Issue.record("Expected error state")
+        }
+
+        await flaky.setFail(false)
+        let retryAction = session.handleKeyEvent(
+            SessionKeyEvent(keyCode: MacKeyCode.rKey, characters: "r", charactersIgnoringModifiers: "r", modifiers: [.command])
+        )
+        #expect(retryAction == .updateUI)
+        try await Task.sleep(for: .milliseconds(100))
+        if case .ready(let res) = session.hud.translationState {
+            #expect(res.candidates.first?.text == "[EN] 你好吗")
+        } else {
+            Issue.record("Expected recovered ready state after Cmd+R")
+        }
+    }
+
     @Test("App Command shortcuts pass through untouched")
     func commandShortcutsPassThrough() {
         let session = makeSession()

@@ -42,10 +42,11 @@ final class CandidatePanelController {
         onNextPinyinPage: @escaping () -> Void,
         onSelectTranslation: @escaping (Int) -> Void,
         onCycleTranslation: @escaping (Int) -> Void,
+        onRetryTranslation: @escaping () -> Void,
         onToggleLanguage: @escaping () -> Void,
         onCycleTone: @escaping () -> Void,
         onToggleTypingMode: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void
+        onOpenSettings: @escaping (SettingsTab) -> Void
     ) {
         let rootView = CandidateHUDView(
             hud: hud,
@@ -54,6 +55,7 @@ final class CandidatePanelController {
             onNextPinyinPage: onNextPinyinPage,
             onSelectTranslation: onSelectTranslation,
             onCycleTranslation: onCycleTranslation,
+            onRetryTranslation: onRetryTranslation,
             onToggleLanguage: onToggleLanguage,
             onCycleTone: onCycleTone,
             onToggleTypingMode: onToggleTypingMode,
@@ -67,6 +69,7 @@ final class CandidatePanelController {
     }
 
     func show(near caretRect: NSRect) {
+        ModeToastPanelController.shared.hideImmediately()
         lastAnchorRect = caretRect
         repositionAndResize(near: caretRect)
         if !panel.isVisible {
@@ -93,46 +96,16 @@ final class CandidatePanelController {
 
         let fitting = hosting.fittingSize
         let width = max(360, min(520, fitting.width > 10 ? ceil(fitting.width) : 440))
-        let height = max(78, min(220, fitting.height > 10 ? ceil(fitting.height) : 112))
+        let height = max(78, min(230, fitting.height > 10 ? ceil(fitting.height) : 112))
 
-        // Locate the screen containing the caret (multi-monitor aware)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(caretRect.origin) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-
-        let clearance: CGFloat = 10
-        let margin: CGFloat = 10
-
-        let belowY = caretRect.minY - height - clearance
-        let aboveY = caretRect.maxY + clearance
-
-        // Prefer placing strictly BELOW the text line; flip strictly ABOVE if below doesn't fit on screen.
-        var originY: CGFloat
-        if belowY >= visibleFrame.minY + margin {
-            originY = belowY
-        } else if aboveY + height <= visibleFrame.maxY - margin {
-            originY = aboveY
-        } else {
-            // Fallback: choose whichever side keeps more of the panel inside visibleFrame, clamped strictly on-screen
-            let spaceBelow = caretRect.minY - visibleFrame.minY
-            let spaceAbove = visibleFrame.maxY - caretRect.maxY
-            let rawY = spaceAbove >= spaceBelow ? aboveY : belowY
-            originY = min(max(rawY, visibleFrame.minY + margin), visibleFrame.maxY - height - margin)
-        }
-
-        // Clamp horizontally strictly within screen bounds
-        var originX = caretRect.minX
-        if originX + width > visibleFrame.maxX - margin {
-            originX = visibleFrame.maxX - width - margin
-        }
-        if originX < visibleFrame.minX + margin {
-            originX = visibleFrame.minX + margin
-        }
-
-        // Always enforce on-screen bounds so the panel can never disappear off-screen
-        originY = min(max(originY, visibleFrame.minY + margin), visibleFrame.maxY - height - margin)
-
-        panel.setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: true)
+        let screens = NSScreen.screens.map { ScreenBounds(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let frame = CaretLayoutCalculator.computePanelFrame(
+            caretRect: caretRect,
+            panelSize: CGSize(width: width, height: height),
+            screens: screens,
+            clearance: 10,
+            margin: 10
+        )
+        panel.setFrame(frame, display: true)
     }
 }

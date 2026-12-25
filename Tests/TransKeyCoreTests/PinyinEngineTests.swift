@@ -141,6 +141,15 @@ struct PinyinEngineTests {
         #expect(withContext.candidates.first?.text == "社址")
     }
 
+    @Test("Non-Pinyin English words surface automatically as raw Latin #1 candidate")
+    func nonPinyinEnglishWordsSurfaceAsCandidateOne() {
+        for word in ["github", "react", "swift", "xcode", "docker", "iphone"] {
+            let res = engine.query(word)
+            #expect(res.candidates.first?.text == word, "Expected \(word) as candidate #1")
+            #expect(res.candidates.first?.isRawLatin == true)
+        }
+    }
+
     @Test("Pinning custom word forces it to #1 and disabling memory ignores learned boosts")
     func pinningAndMemoryToggle() {
         let lex = PinyinLexicon(userDictURL: nil, persistToDisk: false)

@@ -11,18 +11,22 @@ public struct PinyinCandidate: Identifiable, Equatable, Sendable {
     public let matchedPinyin: String
     /// Whether this candidate covers the entire current pinyin buffer.
     public let isFullMatch: Bool
+    /// True when this candidate is raw ASCII/English fallback (e.g. `github`, `swift`, `react`).
+    public let isRawLatin: Bool
 
     public init(
         text: String,
         consumedSyllableCount: Int,
         matchedPinyin: String,
-        isFullMatch: Bool
+        isFullMatch: Bool,
+        isRawLatin: Bool = false
     ) {
         self.id = "\(text)_\(consumedSyllableCount)"
         self.text = text
         self.consumedSyllableCount = consumedSyllableCount
         self.matchedPinyin = matchedPinyin
         self.isFullMatch = isFullMatch
+        self.isRawLatin = isRawLatin
     }
 }
 
@@ -32,6 +36,24 @@ public struct PinyinQueryResult: Equatable, Sendable {
     public let syllables: [String]
     public let formattedPinyin: String
     public let candidates: [PinyinCandidate]
+    public let hasIncompleteTail: Bool
+    public let hasUnparseableRemainder: Bool
+
+    public init(
+        rawInput: String,
+        syllables: [String],
+        formattedPinyin: String,
+        candidates: [PinyinCandidate],
+        hasIncompleteTail: Bool = false,
+        hasUnparseableRemainder: Bool = false
+    ) {
+        self.rawInput = rawInput
+        self.syllables = syllables
+        self.formattedPinyin = formattedPinyin
+        self.candidates = candidates
+        self.hasIncompleteTail = hasIncompleteTail
+        self.hasUnparseableRemainder = hasUnparseableRemainder
+    }
 
     public static let empty = PinyinQueryResult(rawInput: "", syllables: [], formattedPinyin: "", candidates: [])
 }
@@ -57,7 +79,22 @@ public final class PinyinEngine: Sendable {
 
         let segmentations = segmenter.segment(cleaned, maxPaths: 3)
         guard let primary = segmentations.first, !primary.syllables.isEmpty else {
-            return PinyinQueryResult(rawInput: cleaned, syllables: [cleaned], formattedPinyin: cleaned, candidates: [])
+            return PinyinQueryResult(
+                rawInput: cleaned,
+                syllables: [cleaned],
+                formattedPinyin: cleaned,
+                candidates: [
+                    PinyinCandidate(
+                        text: cleaned,
+                        consumedSyllableCount: 1,
+                        matchedPinyin: cleaned,
+                        isFullMatch: true,
+                        isRawLatin: true
+                    )
+                ],
+                hasIncompleteTail: true,
+                hasUnparseableRemainder: true
+            )
         }
 
         let syllables = primary.syllables
@@ -68,6 +105,22 @@ public final class PinyinEngine: Sendable {
             if seenTexts.insert(candidate.text).inserted {
                 candidates.append(candidate)
             }
+        }
+
+        // 0. Smart English word detection: when input contains non-Pinyin letter clusters
+        // (e.g. `github`, `react`, `swift`, `xcode`, `docker`, `iphone`), put the raw English word at #1!
+        let looksLikeEnglish = primary.hasUnparseableRemainder
+            || (cleaned.count >= 4 && !cleaned.contains("'") && isLikelyNonPinyinEnglish(syllables: syllables))
+        if looksLikeEnglish {
+            appendCandidate(
+                PinyinCandidate(
+                    text: cleaned.replacingOccurrences(of: "'", with: ""),
+                    consumedSyllableCount: syllables.count,
+                    matchedPinyin: cleaned,
+                    isFullMatch: true,
+                    isRawLatin: true
+                )
+            )
         }
 
         // 1. Exact full-sequence matches across top segmentations (user-learned & pinned words rank at the very top!)
@@ -216,9 +269,25 @@ public final class PinyinEngine: Sendable {
         return PinyinQueryResult(
             rawInput: cleaned,
             syllables: syllables,
-            formattedPinyin: primary.displayFormatted,
-            candidates: Array(candidates.prefix(limit))
+            formattedPinyin: looksLikeEnglish ? cleaned : primary.displayFormatted,
+            candidates: Array(candidates.prefix(limit)),
+            hasIncompleteTail: primary.hasIncompleteTail,
+            hasUnparseableRemainder: primary.hasUnparseableRemainder
         )
+    }
+
+    /// Detects inputs that only segmented via a chain of bare consonant initials + odd fragments
+    /// (e.g. `slack` -> `s'l'a'c'k`, `figma` -> `f'i'g'm'a`, `swift` -> `s'w'i'f't`).
+    private func isLikelyNonPinyinEnglish(syllables: [String]) -> Bool {
+        guard syllables.count >= 3 else { return false }
+        let bareInitialCount = syllables.filter { !PinyinTable.validSyllables.contains($0) }.count
+        // If most tokens are not valid full syllables and not a known jianpin phrase, treat as English!
+        if bareInitialCount >= 2 && Double(bareInitialCount) / Double(syllables.count) >= 0.5 {
+            if lexicon.jianpinMatches(for: syllables).isEmpty {
+                return true
+            }
+        }
+        return false
     }
 
     public func recordSelection(_ candidate: PinyinCandidate, previousContext: String? = nil) {

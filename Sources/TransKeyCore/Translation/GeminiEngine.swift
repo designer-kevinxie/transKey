@@ -40,8 +40,18 @@ public struct GeminiEngine: TranslationBackend {
     public let kind: TranslationEngineKind = .gemini
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    /// Dedicated warm session keeping HTTP/3 QUIC connections pooled for low-latency live typing.
+    private static let warmSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 15
+        return URLSession(configuration: cfg)
+    }()
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.warmSession
     }
 
     public func translate(_ request: TranslationRequest) async throws -> [TranslationCandidate] {
@@ -86,6 +96,7 @@ public struct GeminiEngine: TranslationBackend {
                     data: retryData,
                     targetLanguage: request.targetLanguage,
                     showReading: cfg.showJapaneseReading,
+                    showNuance: cfg.showJapaneseNuanceHint,
                     defaultStyle: request.tone.shortLabel
                 )
             }
@@ -96,6 +107,7 @@ public struct GeminiEngine: TranslationBackend {
             data: data,
             targetLanguage: request.targetLanguage,
             showReading: cfg.showJapaneseReading,
+            showNuance: cfg.showJapaneseNuanceHint,
             defaultStyle: request.tone.shortLabel
         )
     }
@@ -125,8 +137,8 @@ public struct GeminiEngine: TranslationBackend {
             target: request.targetLanguage
         )
         let readingHint = request.targetLanguage == .japanese
-            ? "For Japanese, include natural hiragana reading (or romaji if appropriate) in \"reading\"."
-            : "Leave \"reading\" as an empty string."
+            ? "For Japanese, include natural hiragana reading in \"reading\", and a very brief 6-12 Chinese-character tone/back-translation check in \"nuance\" (e.g. \"礼貌委婉：表达还有改进空间\")."
+            : "Leave \"reading\" and \"nuance\" as empty strings."
 
         let systemInstruction = """
         You are TransKey, a high-precision macOS input method translator.
@@ -139,7 +151,7 @@ public struct GeminiEngine: TranslationBackend {
         - \(readingHint)
         - Preserve code identifiers, URLs, product names, and numbers accurately.
         - Output ONLY valid JSON matching:
-        {"candidates":[{"text":"...","reading":"...","style":"\(request.tone.shortLabel)"},{"text":"...","reading":"...","style":"备选 1"},{"text":"...","reading":"...","style":"备选 2"}]}
+        {"candidates":[{"text":"...","reading":"...","style":"\(request.tone.shortLabel)","nuance":"..."},{"text":"...","reading":"...","style":"备选 1","nuance":"..."},{"text":"...","reading":"...","style":"备选 2","nuance":"..."}]}
         """
 
         let thinkingLevel = GeminiModelOption.recommendedThinkingLevel(for: model)
@@ -167,9 +179,10 @@ public struct GeminiEngine: TranslationBackend {
                                 "properties": [
                                     "text": ["type": "string"],
                                     "reading": ["type": "string"],
-                                    "style": ["type": "string"]
+                                    "style": ["type": "string"],
+                                    "nuance": ["type": "string"]
                                 ],
-                                "required": ["text", "reading", "style"]
+                                "required": ["text", "reading", "style", "nuance"]
                             ]
                         ]
                     ],
@@ -194,6 +207,7 @@ public struct GeminiEngine: TranslationBackend {
         data: Data,
         targetLanguage: TargetLanguage,
         showReading: Bool,
+        showNuance: Bool = true,
         defaultStyle: String
     ) throws -> [TranslationCandidate] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -209,6 +223,7 @@ public struct GeminiEngine: TranslationBackend {
             from: extractedText,
             targetLanguage: targetLanguage,
             showReading: showReading,
+            showNuance: showNuance,
             defaultStyle: defaultStyle
         ), !structured.isEmpty {
             return structured

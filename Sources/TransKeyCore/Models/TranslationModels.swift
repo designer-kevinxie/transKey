@@ -204,17 +204,21 @@ public struct TranslationCandidate: Identifiable, Equatable, Codable, Sendable {
     public let reading: String?
     /// Optional style label (e.g. "标准", "敬语", "口语").
     public let styleLabel: String?
+    /// Optional concise Chinese nuance/back-translation hint (especially helpful for verifying Japanese register).
+    public let nuanceNote: String?
 
     public init(
         id: String = UUID().uuidString,
         text: String,
         reading: String? = nil,
-        styleLabel: String? = nil
+        styleLabel: String? = nil,
+        nuanceNote: String? = nil
     ) {
         self.id = id
         self.text = text
         self.reading = reading
         self.styleLabel = styleLabel
+        self.nuanceNote = nuanceNote
     }
 }
 
@@ -335,6 +339,33 @@ public enum TypingMode: String, Codable, Sendable, CaseIterable {
         case .directTranslate: return .chinesePinyin
         case .passthrough: return .chinesePinyin
         }
+    }
+}
+
+/// Saved per-application input preference (e.g. Slack -> EN, LINE -> JA, Terminal -> passthrough).
+public struct AppInputProfile: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { bundleIdentifier }
+    public let bundleIdentifier: String
+    public var appName: String
+    public var targetLanguage: TargetLanguage
+    public var typingMode: TypingMode
+    public var tone: TranslationTone
+    public var updatedAt: Date
+
+    public init(
+        bundleIdentifier: String,
+        appName: String,
+        targetLanguage: TargetLanguage,
+        typingMode: TypingMode,
+        tone: TranslationTone,
+        updatedAt: Date = Date()
+    ) {
+        self.bundleIdentifier = bundleIdentifier
+        self.appName = appName
+        self.targetLanguage = targetLanguage
+        self.typingMode = typingMode
+        self.tone = tone
+        self.updatedAt = updatedAt
     }
 }
 

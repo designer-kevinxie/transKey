@@ -17,6 +17,8 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
 
     private let engine: TransKeySessionEngine
     private weak var activeClient: (any IMKTextInput)?
+    private var currentAppBundleID: String = ""
+    private var currentAppName: String = ""
 
     /// Tracks tap-Shift gesture (pressing & releasing Shift alone toggles Pinyin <-> Direct mode).
     private var shiftPressedAlone: Bool = false
@@ -56,6 +58,7 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
         let boxedSender = MainThreadBox(value: sender as? any IMKTextInput)
         MainActor.assumeIsolated {
             self.activeClient = boxedSender.value
+            self.restorePerAppProfile(for: boxedSender.value)
             CandidatePanelController.shared.bind(
                 hud: engine.hud,
                 onSelectPinyin: { [weak self] idx in
@@ -83,23 +86,31 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
                     self.engine.cycleTranslationCandidate(delta: delta)
                     self.updateUI(for: self.resolvedClient())
                 },
+                onRetryTranslation: { [weak self] in
+                    guard let self else { return }
+                    self.engine.retryTranslation()
+                    self.updateUI(for: self.resolvedClient())
+                },
                 onToggleLanguage: { [weak self] in
                     guard let self else { return }
                     self.engine.setTargetLanguage(self.engine.currentTargetLanguage.toggled)
+                    self.persistCurrentAppProfile()
                     self.updateUI(for: self.resolvedClient())
                 },
                 onCycleTone: { [weak self] in
                     guard let self else { return }
                     self.engine.setTone(self.engine.currentTone.next)
+                    self.persistCurrentAppProfile()
                     self.updateUI(for: self.resolvedClient())
                 },
                 onToggleTypingMode: { [weak self] in
                     guard let self else { return }
                     self.engine.toggleTypingMode()
+                    self.persistCurrentAppProfile()
                     self.updateUI(for: self.resolvedClient())
                 },
-                onOpenSettings: {
-                    SettingsWindowController.shared.showWindow()
+                onOpenSettings: { tab in
+                    SettingsWindowController.shared.showWindow(initialTab: tab)
                 }
             )
             if engine.isComposing {
@@ -175,8 +186,11 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
                     } else if flags.isEmpty && shiftPressedAlone {
                         shiftPressedAlone = false
                         engine.toggleTypingMode()
+                        persistCurrentAppProfile()
                         if engine.isComposing {
                             updateUI(for: textClient)
+                        } else {
+                            showModeToast(for: textClient)
                         }
                         return true
                     } else {
@@ -191,9 +205,24 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
             guard ev.type == .keyDown else { return false }
             shiftPressedAlone = false
 
+            let prevLang = engine.currentTargetLanguage
+            let prevMode = engine.currentTypingMode
+            let prevTone = engine.currentTone
+            let wasComposing = engine.isComposing
+
             let sessionEvent = convert(ev)
             let action = engine.handleKeyEvent(sessionEvent)
             apply(action: action, to: textClient)
+
+            let modeOrLangChanged = (engine.currentTargetLanguage != prevLang)
+                || (engine.currentTypingMode != prevMode)
+                || (engine.currentTone != prevTone)
+            if modeOrLangChanged {
+                persistCurrentAppProfile()
+                if !wasComposing && !engine.isComposing {
+                    showModeToast(for: textClient)
+                }
+            }
             return action != .passThrough
         }
     }
@@ -300,6 +329,8 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
         MainActor.assumeIsolated {
             engine.setTargetLanguage(.english)
             SettingsStore.shared.defaultTargetLanguage = .english
+            persistCurrentAppProfile()
+            if !engine.isComposing { showModeToast(for: resolvedClient()) }
         }
     }
 
@@ -307,19 +338,33 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
         MainActor.assumeIsolated {
             engine.setTargetLanguage(.japanese)
             SettingsStore.shared.defaultTargetLanguage = .japanese
+            persistCurrentAppProfile()
+            if !engine.isComposing { showModeToast(for: resolvedClient()) }
         }
     }
 
     @objc private func selectPinyinMode() {
-        MainActor.assumeIsolated { engine.setTypingMode(.chinesePinyin) }
+        MainActor.assumeIsolated {
+            engine.setTypingMode(.chinesePinyin)
+            persistCurrentAppProfile()
+            if !engine.isComposing { showModeToast(for: resolvedClient()) }
+        }
     }
 
     @objc private func selectDirectMode() {
-        MainActor.assumeIsolated { engine.setTypingMode(.directTranslate) }
+        MainActor.assumeIsolated {
+            engine.setTypingMode(.directTranslate)
+            persistCurrentAppProfile()
+            if !engine.isComposing { showModeToast(for: resolvedClient()) }
+        }
     }
 
     @objc private func selectPassthroughMode() {
-        MainActor.assumeIsolated { engine.setTypingMode(.passthrough) }
+        MainActor.assumeIsolated {
+            engine.setTypingMode(.passthrough)
+            persistCurrentAppProfile()
+            if !engine.isComposing { showModeToast(for: resolvedClient()) }
+        }
     }
 
     @objc private func selectToneFromMenu(_ sender: NSMenuItem) {
@@ -328,7 +373,54 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
         MainActor.assumeIsolated {
             engine.setTone(tone)
             SettingsStore.shared.defaultTone = tone
+            persistCurrentAppProfile()
         }
+    }
+
+    // MARK: - Per-App Memory & Mode Toast
+
+    @MainActor
+    private func restorePerAppProfile(for client: (any IMKTextInput)?) {
+        let bundleID = client?.bundleIdentifier() ?? ""
+        currentAppBundleID = bundleID
+        if !bundleID.isEmpty,
+           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
+           let name = app.localizedName {
+            currentAppName = name
+        } else {
+            currentAppName = bundleID
+        }
+
+        if let saved = SettingsStore.shared.profile(forBundleID: bundleID) {
+            engine.applyProfile(
+                targetLanguage: saved.targetLanguage,
+                typingMode: saved.typingMode,
+                tone: saved.tone
+            )
+        }
+    }
+
+    @MainActor
+    private func persistCurrentAppProfile() {
+        guard !currentAppBundleID.isEmpty else { return }
+        SettingsStore.shared.saveProfile(
+            forBundleID: currentAppBundleID,
+            appName: currentAppName,
+            targetLanguage: engine.currentTargetLanguage,
+            typingMode: engine.currentTypingMode,
+            tone: engine.currentTone
+        )
+    }
+
+    @MainActor
+    private func showModeToast(for client: (any IMKTextInput)?) {
+        let anchor = resolveCaretRect(from: client)
+        ModeToastPanelController.shared.show(
+            typingMode: engine.currentTypingMode,
+            targetLanguage: engine.currentTargetLanguage,
+            tone: engine.currentTone,
+            near: anchor
+        )
     }
 
     @objc private func openPreferences() {
@@ -401,6 +493,7 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
 
     @MainActor
     private func resolveCaretRect(from client: (any IMKTextInput)?) -> NSRect {
+        let screens = NSScreen.screens.map { ScreenBounds(frame: $0.frame, visibleFrame: $0.visibleFrame) }
         let endIdx = max(0, engine.markedText.utf16.count - 1)
         var lineRect: NSRect?
 
@@ -408,7 +501,7 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
             // 1. Query attributes(forCharacterIndex:lineHeightRectangle:) first (reliable in AppKit & Electron)
             var attrStart = NSRect.zero
             _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &attrStart)
-            if Self.isValidScreenRect(attrStart) {
+            if CaretLayoutCalculator.isValidScreenRect(attrStart, screens: screens) {
                 lineRect = attrStart
             }
 
@@ -416,7 +509,7 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
             if lineRect == nil {
                 var actual = NSRange(location: 0, length: 0)
                 let first = client.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: &actual)
-                if Self.isValidScreenRect(first) {
+                if CaretLayoutCalculator.isValidScreenRect(first, screens: screens) {
                     lineRect = first
                 }
             }
@@ -425,49 +518,26 @@ final class TransKeyInputController: IMKInputController, @unchecked Sendable {
             if lineRect == nil && endIdx > 0 {
                 var attrEnd = NSRect.zero
                 _ = client.attributes(forCharacterIndex: endIdx, lineHeightRectangle: &attrEnd)
-                if Self.isValidScreenRect(attrEnd) {
+                if CaretLayoutCalculator.isValidScreenRect(attrEnd, screens: screens) {
                     lineRect = attrEnd
                 }
             }
             if lineRect == nil && endIdx > 0 {
                 var actual = NSRange(location: 0, length: 0)
                 let firstEnd = client.firstRect(forCharacterRange: NSRange(location: endIdx, length: 0), actualRange: &actual)
-                if Self.isValidScreenRect(firstEnd) {
+                if CaretLayoutCalculator.isValidScreenRect(firstEnd, screens: screens) {
                     lineRect = firstEnd
                 }
             }
         }
 
         // 4. Bulletproof fallback if host app returns degenerate (0,0) coordinates: anchor cleanly near mouse cursor
-        var resolved = lineRect ?? {
+        let rawResolved = lineRect ?? {
             let mouse = NSEvent.mouseLocation
             return NSRect(x: mouse.x, y: mouse.y - 26, width: 4, height: 22)
         }()
 
-        // Ensure generous line height so the panel never touches ascenders/descenders
-        if resolved.height < 22 {
-            let delta = 22 - resolved.height
-            resolved.origin.y -= delta * 0.25
-            resolved.size.height = 22
-        }
-        return resolved
-    }
-
-    /// Rejects degenerate `(0, 0, 0, h)` / NaN / off-screen rects returned by some Electron/Chromium fields.
-    @MainActor
-    private static func isValidScreenRect(_ rect: NSRect) -> Bool {
-        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
-              rect.size.width.isFinite, rect.size.height.isFinite else {
-            return false
-        }
-        // Reject exact/near-zero origin (bottom-left corner sentinel returned by apps without IME rect support)
-        if abs(rect.origin.x) < 2 && abs(rect.origin.y) < 2 {
-            return false
-        }
-        // Must lie within (or very close to) at least one connected display
-        return NSScreen.screens.contains { screen in
-            screen.frame.insetBy(dx: -40, dy: -40).contains(rect.origin)
-        }
+        return CaretLayoutCalculator.normalizedCaretRect(rawResolved, minLineHeight: 22)
     }
 
     private func convert(_ event: NSEvent) -> SessionKeyEvent {

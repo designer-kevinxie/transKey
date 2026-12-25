@@ -47,6 +47,7 @@ public enum MacKeyCode {
     public static let equal: UInt16 = 24
     public static let leftBracket: UInt16 = 33
     public static let rightBracket: UInt16 = 30
+    public static let rKey: UInt16 = 15
 }
 
 /// Live translation state rendered in the floating HUD.
@@ -86,8 +87,13 @@ public final class HUDViewModel {
     public var pinyinTotalPages: Int = 0
 
     public var translationState: TranslationHUDState = .idle
+    /// Most recent successful translation kept visible (dimmed) while a newer translation is in-flight
+    /// so the HUD never flickers or bounces vertically on every keystroke.
+    public var lastCompletedResult: TranslationResult? = nil
+    public var isRefreshing: Bool = false
     public var selectedTranslationIndex: Int = 0
     public var isPendingCommit: Bool = false
+    public var isInlineEnglishActive: Bool = false
 
     public var effectiveSourcePreview: String {
         if let active = pinyinPageCandidates[safe: selectedPinyinIndex] {
@@ -115,12 +121,19 @@ public final class TransKeySessionEngine {
     /// we learn both individual selections, bigram transitions, and newly stitched compound phrases
     /// — while cleanly discarding any segment the user backspaced away!
     private struct AcceptedSegment {
+        let startOffset: Int
+        let length: Int
         let pinyin: String
         let text: String
+
+        var endOffset: Int { startOffset + length }
     }
     private var acceptedSegments: [AcceptedSegment] = []
 
     private var rawPinyin: String = ""
+    /// True after the user types an uppercase English letter (e.g. `R` in `React`, `M` in `MacBook`)
+    /// so lowercase continuation letters append directly as English until `Space` returns to Pinyin.
+    private var inlineEnglishActive: Bool = false
     private var pinyinQuery: PinyinQueryResult = .empty
     private var pinyinPage: Int = 0
     private var selectedPinyinIndex: Int = 0
@@ -131,6 +144,7 @@ public final class TransKeySessionEngine {
     private var tone: TranslationTone
 
     private var translationState: TranslationHUDState = .idle
+    private var lastCompletedResult: TranslationResult? = nil
     private var selectedTranslationIndex: Int = 0
     private var lastTranslatedSource: String = ""
     private var lastTranslatedTarget: TargetLanguage?
@@ -203,13 +217,9 @@ public final class TransKeySessionEngine {
     public func toggleTypingMode() {
         // If user had raw pinyin, flush top candidate into composedText before switching to direct mode
         if typingMode == .chinesePinyin && !rawPinyin.isEmpty {
-            if let top = currentSelectedPinyinCandidate {
-                composedText += top.text
-            } else {
-                composedText += rawPinyin
-            }
-            clearPinyinState()
+            flushTopPinyinCandidate()
         }
+        inlineEnglishActive = false
         typingMode = typingMode.nextActive
         if isComposing {
             scheduleTranslation(immediate: false)
@@ -217,16 +227,28 @@ public final class TransKeySessionEngine {
         syncHUD()
     }
 
-    /// Forces all pending composition to clear (e.g. when client deactivates or commits externally).
+    /// Restores a saved per-app profile (when idle) without interrupting an active composition.
+    public func applyProfile(targetLanguage newLang: TargetLanguage, typingMode newMode: TypingMode, tone newTone: TranslationTone) {
+        guard !isComposing else { return }
+        self.targetLanguage = newLang
+        self.typingMode = newMode
+        self.tone = newTone
+        syncHUD()
+    }
+
+    /// Retries translation immediately (triggered by `⌘R` or clicking the HUD error strip).
+    public func retryTranslation() {
+        guard isComposing else { return }
+        lastTranslatedSource = ""
+        scheduleTranslation(immediate: true)
+        syncHUD()
+    }
+
+    /// Forces all pending composition to clear (e.g. when client deactivates or user clicks another window).
+    /// Commits the user's original source text rather than an unexpected partial translation.
     public func commitExternalAndReset() -> String? {
         guard isComposing else { return nil }
-        let fallbackText: String
-        if case .ready(let res) = translationState,
-           let candidate = res.candidates[safe: selectedTranslationIndex] {
-            fallbackText = candidate.text
-        } else {
-            fallbackText = effectiveSourceText
-        }
+        let fallbackText = effectiveSourceText
         resetBuffer()
         syncHUD()
         return fallbackText
@@ -306,6 +328,11 @@ public final class TransKeySessionEngine {
                         syncHUD()
                         return .commit(text: chosen.text, historyRecord: record)
                     }
+                }
+                // Cmd+R -> retry failed or stale translation immediately
+                if event.keyCode == MacKeyCode.rKey || event.charactersIgnoringModifiers.lowercased() == "r" {
+                    retryTranslation()
+                    return .updateUI
                 }
                 // Cmd+Return -> commit translation (or wait for in-flight translation)
                 if event.keyCode == MacKeyCode.returnKey || event.keyCode == MacKeyCode.keypadEnter {
@@ -401,11 +428,13 @@ public final class TransKeySessionEngine {
                         composedText += rawPinyin
                         clearPinyinState()
                     }
+                    inlineEnglishActive = false
                     scheduleTranslation(immediate: false)
                     syncHUD()
                     return .updateUI
                 } else {
-                    // In direct mode (or after Hanzi committed), Space inserts a space into the sentence buffer!
+                    // Exiting inline English word (e.g. `React` + Space -> resume Chinese Pinyin seamlessly!)
+                    inlineEnglishActive = false
                     composedText.append(" ")
                     scheduleTranslation(immediate: false)
                     syncHUD()
@@ -452,7 +481,7 @@ public final class TransKeySessionEngine {
     // MARK: - Character Modes
 
     private func handleChinesePinyinCharacter(_ ch: String, modifiers: SessionKeyEvent.Modifiers) -> SessionAction {
-        // Digit 1..5 selects Pinyin candidate when rawPinyin is active
+        // Digit 1..7 selects Pinyin candidate when rawPinyin is active
         if !rawPinyin.isEmpty, let digit = Int(ch), (1...pageSize).contains(digit) {
             let globalIndex = pinyinPage * pageSize + (digit - 1)
             if let candidate = pinyinQuery.candidates[safe: globalIndex] {
@@ -463,8 +492,21 @@ public final class TransKeySessionEngine {
             }
         }
 
-        // Lowercase a-z or apostrophe builds Pinyin buffer
         if ch.count == 1, let c = ch.first {
+            // Inline English continuation: after an uppercase letter (e.g. `R` in `React`, `M` in `MacBook`),
+            // keep appending ASCII letters/digits/symbols directly as English until Space!
+            if inlineEnglishActive && rawPinyin.isEmpty {
+                if c.isASCII && (c.isLetter || c.isNumber || c == "." || c == "_" || c == "-" || c == "/" || c == "+") {
+                    composedText.append(c)
+                    scheduleTranslation(immediate: false)
+                    syncHUD()
+                    return .updateUI
+                } else {
+                    inlineEnglishActive = false
+                }
+            }
+
+            // Lowercase a-z or apostrophe builds Pinyin buffer
             if (c >= "a" && c <= "z") || (c == "'" && !rawPinyin.isEmpty) {
                 rawPinyin.append(c)
                 refreshPinyinQuery()
@@ -473,12 +515,13 @@ public final class TransKeySessionEngine {
                 return .updateUI
             }
 
-            // Uppercase letter while composing: flush pinyin & append English letter inline (supports mixed Chinese+API/URL!)
+            // Uppercase letter: flush pinyin & enter inline English mode (supports `这个React组件`, `API`, `MacBook`!)
             if c >= "A" && c <= "Z" {
                 if !rawPinyin.isEmpty {
                     flushTopPinyinCandidate()
                 }
                 composedText.append(c)
+                inlineEnglishActive = true
                 scheduleTranslation(immediate: false)
                 syncHUD()
                 return .updateUI
@@ -490,6 +533,7 @@ public final class TransKeySessionEngine {
             if !rawPinyin.isEmpty {
                 flushTopPinyinCandidate()
             }
+            inlineEnglishActive = false
             let mapped = mapPunctuationIfNeeded(ch)
             composedText.append(mapped)
             scheduleTranslation(immediate: false)
@@ -566,14 +610,16 @@ public final class TransKeySessionEngine {
             }
         } else if !composedText.isEmpty {
             composedText.removeLast()
-            // Keep acceptedSegments consistent when user backspaces away a mistake (don't learn typos!)
-            if let last = acceptedSegments.last {
-                if last.text.count <= 1 {
-                    acceptedSegments.removeLast()
-                } else {
-                    // Partial deletion breaks the exact pinyin alignment of that last segment; drop it from learning
-                    acceptedSegments.removeLast()
-                }
+            let newCount = composedText.count
+            // Exact character-span alignment: only remove segments whose span exceeds the new composedText length.
+            // Earlier valid segments remain 100% intact for compound/bigram learning!
+            while let last = acceptedSegments.last, last.endOffset > newCount {
+                acceptedSegments.removeLast()
+            }
+            if let lastChar = composedText.last {
+                inlineEnglishActive = inlineEnglishActive && lastChar.isASCII && lastChar.isLetter
+            } else {
+                inlineEnglishActive = false
             }
         }
 
@@ -600,8 +646,18 @@ public final class TransKeySessionEngine {
     }
 
     private func acceptPinyinCandidate(_ candidate: PinyinCandidate) {
+        let startOffset = composedText.count
         composedText += candidate.text
-        acceptedSegments.append(AcceptedSegment(pinyin: candidate.matchedPinyin, text: candidate.text))
+        if !candidate.isRawLatin {
+            acceptedSegments.append(
+                AcceptedSegment(
+                    startOffset: startOffset,
+                    length: candidate.text.count,
+                    pinyin: candidate.matchedPinyin,
+                    text: candidate.text
+                )
+            )
+        }
         let remaining = pinyinEngine.remainingRawInput(afterConsuming: candidate.consumedSyllableCount, from: pinyinQuery)
         if remaining.isEmpty {
             clearPinyinState()
@@ -612,9 +668,19 @@ public final class TransKeySessionEngine {
     }
 
     private func flushTopPinyinCandidate() {
+        let startOffset = composedText.count
         if let top = currentSelectedPinyinCandidate {
             composedText += top.text
-            acceptedSegments.append(AcceptedSegment(pinyin: top.matchedPinyin, text: top.text))
+            if !top.isRawLatin {
+                acceptedSegments.append(
+                    AcceptedSegment(
+                        startOffset: startOffset,
+                        length: top.text.count,
+                        pinyin: top.matchedPinyin,
+                        text: top.text
+                    )
+                )
+            }
         } else {
             composedText += rawPinyin
         }
@@ -640,8 +706,15 @@ public final class TransKeySessionEngine {
         guard configProvider().inputMemoryEnabled else { return }
 
         var segments = acceptedSegments
-        if !rawPinyin.isEmpty, let activePy = currentSelectedPinyinCandidate {
-            segments.append(AcceptedSegment(pinyin: activePy.matchedPinyin, text: activePy.text))
+        if !rawPinyin.isEmpty, let activePy = currentSelectedPinyinCandidate, !activePy.isRawLatin {
+            segments.append(
+                AcceptedSegment(
+                    startOffset: composedText.count,
+                    length: activePy.text.count,
+                    pinyin: activePy.matchedPinyin,
+                    text: activePy.text
+                )
+            )
         }
         guard !segments.isEmpty else { return }
 
@@ -743,7 +816,13 @@ public final class TransKeySessionEngine {
 
         let target = targetLanguage
         let currentTone = tone
-        let debounceMs = immediate ? 0 : max(80, config.liveTranslateDebounceMs)
+        // Smart tail-aware debounce: when the user is mid-syllable (`mingt`), wait a bit longer
+        // to avoid firing wasted API calls on broken partial characters.
+        let baseDebounce = max(80, config.liveTranslateDebounceMs)
+        let smartDebounce = (!rawPinyin.isEmpty && pinyinQuery.hasIncompleteTail && !pinyinQuery.hasUnparseableRemainder)
+            ? max(baseDebounce + 180, 440)
+            : baseDebounce
+        let debounceMs = immediate ? 0 : smartDebounce
         let service = translator
 
         translationState = .translating
@@ -780,6 +859,7 @@ public final class TransKeySessionEngine {
         lastTranslatedSource = result.sourceText
         lastTranslatedTarget = result.targetLanguage
         lastTranslatedTone = result.tone
+        lastCompletedResult = result
         translationState = .ready(result)
         selectedTranslationIndex = 0
 
@@ -830,8 +910,10 @@ public final class TransKeySessionEngine {
         generation &+= 1
         composedText = ""
         acceptedSegments.removeAll()
+        inlineEnglishActive = false
         clearPinyinState()
         translationState = .idle
+        lastCompletedResult = nil
         selectedTranslationIndex = 0
         lastTranslatedSource = ""
         lastTranslatedTarget = nil
@@ -861,8 +943,15 @@ public final class TransKeySessionEngine {
         hud.pinyinTotalPages = totalPages
 
         hud.translationState = translationState
+        hud.lastCompletedResult = lastCompletedResult
+        if case .translating = translationState {
+            hud.isRefreshing = true
+        } else {
+            hud.isRefreshing = false
+        }
         hud.selectedTranslationIndex = selectedTranslationIndex
         hud.isPendingCommit = commitOnTranslationReady
+        hud.isInlineEnglishActive = inlineEnglishActive
     }
 }
 

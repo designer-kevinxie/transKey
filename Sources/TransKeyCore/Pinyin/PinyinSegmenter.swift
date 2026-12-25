@@ -8,6 +8,21 @@ public struct PinyinSegmentation: Equatable, Sendable {
     public let consumedLength: Int
     /// Whether the final token is an incomplete prefix rather than a full syllable.
     public let hasIncompleteTail: Bool
+    /// True when the input contains character sequences that cannot be validly segmented as Mandarin Pinyin
+    /// (e.g. English words like `github`, `react`, `swift`, `xcode`, `docker`).
+    public let hasUnparseableRemainder: Bool
+
+    public init(
+        syllables: [String],
+        consumedLength: Int,
+        hasIncompleteTail: Bool,
+        hasUnparseableRemainder: Bool = false
+    ) {
+        self.syllables = syllables
+        self.consumedLength = consumedLength
+        self.hasIncompleteTail = hasIncompleteTail
+        self.hasUnparseableRemainder = hasUnparseableRemainder
+    }
 
     public var displayFormatted: String {
         syllables.joined(separator: "'")
@@ -30,23 +45,27 @@ public struct PinyinSegmenter: Sendable {
             let chunks = cleaned.split(separator: "'", omittingEmptySubsequences: true).map(String.init)
             var combined: [String] = []
             var incomplete = false
+            var unparseable = false
             for (idx, chunk) in chunks.enumerated() {
                 let segs = segmentChunk(chunk, maxPaths: 1)
                 if let best = segs.first {
                     combined.append(contentsOf: best.syllables)
+                    if best.hasUnparseableRemainder { unparseable = true }
                     if idx == chunks.count - 1 {
                         incomplete = best.hasIncompleteTail
                     }
                 } else {
                     combined.append(chunk)
                     incomplete = true
+                    unparseable = true
                 }
             }
             return [
                 PinyinSegmentation(
                     syllables: combined,
                     consumedLength: cleaned.count,
-                    hasIncompleteTail: incomplete
+                    hasIncompleteTail: incomplete,
+                    hasUnparseableRemainder: unparseable
                 )
             ]
         }
@@ -58,6 +77,7 @@ public struct PinyinSegmenter: Sendable {
         var syllables: [String]
         var score: Int
         var hasIncompleteTail: Bool
+        var hasUnparseableRemainder: Bool = false
     }
 
     private func segmentChunk(_ input: String, maxPaths: Int) -> [PinyinSegmentation] {
@@ -126,7 +146,8 @@ public struct PinyinSegmenter: Sendable {
         // Deduplicate & sort final paths
         var finalPaths = dp[n]
         if finalPaths.isEmpty {
-            // Fallback: find longest prefix that has valid paths
+            // Input contains non-Pinyin clusters (e.g. `github`, `react`, `swift`, `xcode`):
+            // flag `hasUnparseableRemainder = true` so PinyinEngine surfaces the raw English word cleanly!
             for k in stride(from: n - 1, through: 1, by: -1) {
                 if !dp[k].isEmpty {
                     let remainder = String(chars[k..<n])
@@ -134,11 +155,22 @@ public struct PinyinSegmenter: Sendable {
                         Path(
                             syllables: p.syllables + [remainder],
                             score: p.score - 50,
-                            hasIncompleteTail: true
+                            hasIncompleteTail: true,
+                            hasUnparseableRemainder: true
                         )
                     }
                     break
                 }
+            }
+            if finalPaths.isEmpty {
+                finalPaths = [
+                    Path(
+                        syllables: [input],
+                        score: -100,
+                        hasIncompleteTail: true,
+                        hasUnparseableRemainder: true
+                    )
+                ]
             }
         }
 
@@ -151,7 +183,8 @@ public struct PinyinSegmenter: Sendable {
                     PinyinSegmentation(
                         syllables: p.syllables,
                         consumedLength: n,
-                        hasIncompleteTail: p.hasIncompleteTail
+                        hasIncompleteTail: p.hasIncompleteTail,
+                        hasUnparseableRemainder: p.hasUnparseableRemainder
                     )
                 )
                 if results.count >= maxPaths { break }

@@ -188,7 +188,7 @@ struct TranslationEngineTests {
               "content": [
                 {
                   "type": "text",
-                  "text": "{\\"candidates\\":[{\\"text\\":\\"明日の午後3時に会議を予定しております。\\",\\"reading\\":\\"あしたの ごご3じに かいぎを よていしております。\\",\\"style\\":\\"敬语\\"},{\\"text\\":\\"明日の午後3時に会議があります。\\",\\"reading\\":\\"あしたの ごご3じに かいぎが あります。\\",\\"style\\":\\"自然\\"}]}"
+                  "text": "{\\"candidates\\":[{\\"text\\":\\"明日の午後3時に会議を予定しております。\\",\\"reading\\":\\"あしたの ごご3じに かいぎを よていしております。\\",\\"style\\":\\"敬语\\",\\"nuance\\":\\"敬语正式：预约明天下午3点会议\\"},{\\"text\\":\\"明日の午後3時に会議があります。\\",\\"reading\\":\\"あしたの ごご3じに かいぎが あります。\\",\\"style\\":\\"自然\\",\\"nuance\\":\\"日常礼貌：明天下午3点有会\\"}]}"
                 }
               ]
             }
@@ -199,13 +199,65 @@ struct TranslationEngineTests {
             data: Data(json.utf8),
             targetLanguage: .japanese,
             showReading: true,
+            showNuance: true,
             defaultStyle: "敬语"
         )
         #expect(candidates.count == 2)
         #expect(candidates[0].text == "明日の午後3時に会議を予定しております。")
         #expect(candidates[0].reading == "あしたの ごご3じに かいぎを よていしております。")
         #expect(candidates[0].styleLabel == "敬语")
+        #expect(candidates[0].nuanceNote == "敬语正式：预约明天下午3点会议")
         #expect(candidates[1].styleLabel == "自然")
+
+        let hiddenNuance = try GeminiEngine.parseInteractionsResponse(
+            data: Data(json.utf8),
+            targetLanguage: .japanese,
+            showReading: true,
+            showNuance: false,
+            defaultStyle: "敬语"
+        )
+        #expect(hiddenNuance[0].nuanceNote == nil)
+    }
+
+    @MainActor
+    @Test("Backup store exports and merges user memory, glossary, and per-app profiles cleanly")
+    func backupExportAndImportRoundTrip() throws {
+        let srcLex = PinyinLexicon(userDictURL: nil, persistToDisk: false)
+        srcLex.addCustomWord(pinyin: "yi jian", text: "译键", isPinned: true)
+
+        let glossary = [
+            GlossaryEntry(sourceTerm: "上线", englishTarget: "launch", japaneseTarget: "リリース")
+        ]
+        let profiles: [String: AppInputProfile] = [
+            "com.tinyspeck.slackmacgap": AppInputProfile(
+                bundleIdentifier: "com.tinyspeck.slackmacgap",
+                appName: "Slack",
+                targetLanguage: .english,
+                typingMode: .chinesePinyin,
+                tone: .casual
+            )
+        ]
+
+        let jsonData = try TransKeyBackupStore.exportJSON(
+            lexicon: srcLex,
+            glossary: glossary,
+            appProfiles: profiles
+        )
+        let decoded = try TransKeyBackupStore.decodeJSON(jsonData)
+
+        let dstLex = PinyinLexicon(userDictURL: nil, persistToDisk: false)
+        let suiteName = "tk.test.backup.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let dstSettings = SettingsStore(defaults: defaults, useKeychain: false)
+
+        let summary = TransKeyBackupStore.importArchive(decoded, into: dstLex, settings: dstSettings)
+        #expect(summary.importedMemoryEntries == 1)
+        #expect(summary.importedGlossaryEntries == 1)
+        #expect(summary.importedAppProfiles == 1)
+        #expect(dstLex.allMemoryEntries().first?.text == "译键")
+        #expect(dstLex.allMemoryEntries().first?.isPinned == true)
+        #expect(dstSettings.profile(forBundleID: "com.tinyspeck.slackmacgap")?.targetLanguage == .english)
     }
 
     @Test("Router prioritizes Gemini automatically when Gemini API Key is configured")

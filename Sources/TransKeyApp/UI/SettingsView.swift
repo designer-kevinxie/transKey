@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import TransKeyCore
+import UniformTypeIdentifiers
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case playground = "实时体验"
@@ -205,6 +206,12 @@ private struct PlaygroundTabView: View {
                                             .foregroundStyle(.secondary)
                                             .textSelection(.enabled)
                                     }
+                                    if let nuance = item.nuanceNote, !nuance.isEmpty {
+                                        Label(nuance, systemImage: "checkmark.bubble")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                    }
                                 }
                                 Spacer()
                                 if let style = item.styleLabel {
@@ -300,6 +307,12 @@ private struct EnginesTabView: View {
     @State private var isTestingGemini = false
     @State private var geminiTestMessage: String?
     @State private var geminiTestSucceeded: Bool?
+    @State private var isTestingOpenAI = false
+    @State private var openAITestMessage: String?
+    @State private var openAITestSucceeded: Bool?
+    @State private var isTestingDeepL = false
+    @State private var deepLTestMessage: String?
+    @State private var deepLTestSucceeded: Bool?
 
     var body: some View {
         ScrollView {
@@ -504,6 +517,45 @@ private struct EnginesTabView: View {
                             }
                         }
                     }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            testOpenAIConnection()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isTestingOpenAI {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "bolt.horizontal.circle")
+                                }
+                                Text("测试连接")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isTestingOpenAI || !store.snapshot.isOpenAIConfigured)
+
+                        if store.preferredEngine != .openAICompatible && store.snapshot.isOpenAIConfigured {
+                            Button("设为首选引擎") {
+                                store.preferredEngine = .openAICompatible
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    if let openAITestMessage {
+                        let ok = openAITestSucceeded == true
+                        HStack(spacing: 6) {
+                            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(ok ? Color.green : Color.orange)
+                            Text(openAITestMessage)
+                                .font(.caption)
+                                .foregroundStyle(ok ? Color.primary : Color.orange)
+                                .textSelection(.enabled)
+                        }
+                    }
                 }
                 .padding(14)
                 .background(Color.primary.opacity(0.035))
@@ -534,6 +586,45 @@ private struct EnginesTabView: View {
                         GridRow {
                             Text("").frame(width: 96)
                             Toggle("使用 DeepL Pro 接口 (api.deepl.com)", isOn: $store.deepLUseProEndpoint)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            testDeepLConnection()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isTestingDeepL {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "bolt.horizontal.circle")
+                                }
+                                Text("测试连接")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isTestingDeepL || !store.snapshot.isDeepLConfigured)
+
+                        if store.preferredEngine != .deepL && store.snapshot.isDeepLConfigured {
+                            Button("设为首选引擎") {
+                                store.preferredEngine = .deepL
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    if let deepLTestMessage {
+                        let ok = deepLTestSucceeded == true
+                        HStack(spacing: 6) {
+                            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(ok ? Color.green : Color.orange)
+                            Text(deepLTestMessage)
+                                .font(.caption)
+                                .foregroundStyle(ok ? Color.primary : Color.orange)
+                                .textSelection(.enabled)
                         }
                     }
                 }
@@ -580,6 +671,78 @@ private struct EnginesTabView: View {
             }
         }
     }
+
+    private func testOpenAIConnection() {
+        isTestingOpenAI = true
+        openAITestMessage = nil
+        openAITestSucceeded = nil
+        let cfg = store.snapshot
+        let start = ContinuousClock.now
+
+        Task {
+            do {
+                let engine = OpenAICompatibleEngine()
+                let req = TranslationRequest(
+                    text: "明天下午三点开会",
+                    sourceLanguage: .chineseSimplified,
+                    targetLanguage: .english,
+                    tone: .natural,
+                    configuration: cfg
+                )
+                let candidates = try await engine.translate(req)
+                let elapsed = ContinuousClock.now - start
+                let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+                let preview = candidates.first?.text ?? ""
+                await MainActor.run {
+                    isTestingOpenAI = false
+                    openAITestSucceeded = true
+                    openAITestMessage = "连接成功（\(max(1, ms))ms · \(candidates.count) 条候选）：\(preview)"
+                }
+            } catch {
+                await MainActor.run {
+                    isTestingOpenAI = false
+                    openAITestSucceeded = false
+                    openAITestMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func testDeepLConnection() {
+        isTestingDeepL = true
+        deepLTestMessage = nil
+        deepLTestSucceeded = nil
+        let cfg = store.snapshot
+        let start = ContinuousClock.now
+
+        Task {
+            do {
+                let engine = DeepLEngine()
+                let req = TranslationRequest(
+                    text: "明天下午三点开会",
+                    sourceLanguage: .chineseSimplified,
+                    targetLanguage: .japanese,
+                    tone: .formal,
+                    configuration: cfg
+                )
+                let candidates = try await engine.translate(req)
+                let elapsed = ContinuousClock.now - start
+                let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+                let preview = candidates.first?.text ?? ""
+                await MainActor.run {
+                    isTestingDeepL = false
+                    deepLTestSucceeded = true
+                    deepLTestMessage = "连接成功（\(max(1, ms))ms）：\(preview)"
+                }
+            } catch {
+                await MainActor.run {
+                    isTestingDeepL = false
+                    deepLTestSucceeded = false
+                    deepLTestMessage = error.localizedDescription
+                }
+            }
+        }
+    }
 }
 
 // MARK: - 3. Input & Shortcuts Tab
@@ -596,6 +759,7 @@ private struct InputSettingsTabView: View {
         ("- / = 或 [ / ]", "拼音候选词翻页（← / → 左右选词）"),
         ("⌘1 / ⌘2 / ⌘3", "直接上屏第 1 / 2 / 3 条译文候选"),
         ("↑ / ↓", "上下切换多条译文候选"),
+        ("⌘R", "翻译出错或超时时立即重试"),
         ("轻按 Shift 或 ⌥Space", "在「中文拼音」与「直接输入翻译 (EN→JA)」间切换"),
         ("Esc", "清空当前输入并隐藏悬浮窗")
     ]
@@ -641,11 +805,50 @@ private struct InputSettingsTabView: View {
                     }
 
                     Toggle("开启中文输入偏好记忆（高频词、自造词与上下文自动靠前）", isOn: $store.inputMemoryEnabled)
+                    Toggle("按应用自动记忆目标语言与输入模式（如 Slack→EN、LINE→JA）", isOn: $store.perAppMemoryEnabled)
                     Toggle("日语译文下方显示读音（假名 / 罗马音）", isOn: $store.showJapaneseReading)
+                    Toggle("日语译文附带中文语气校验提示（0 额外延迟，确认敬语/口语）", isOn: $store.showJapaneseNuanceHint)
                     Toggle("启用模糊拼音（zh/z, ch/c, sh/s, in/ing 等）", isOn: $store.fuzzyPinyinEnabled)
                     Toggle("中文拼音模式自动转换中文标点", isOn: $store.smartPunctuationEnabled)
                 }
                 .formStyle(.grouped)
+
+                if store.perAppMemoryEnabled && !store.appProfiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("已记住的应用偏好（\(store.appProfiles.count) 个应用）")
+                                .font(.headline)
+                            Spacer()
+                            Button("清空应用记忆", role: .destructive) {
+                                store.clearAppProfiles()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+
+                        ForEach(Array(store.appProfiles.values).sorted(by: { $0.updatedAt > $1.updatedAt })) { profile in
+                            HStack(spacing: 8) {
+                                Text(profile.appName)
+                                    .font(.subheadline.weight(.medium))
+                                Spacer()
+                                Text("\(profile.typingMode.shortLabel) · \(profile.targetLanguage.flag) \(profile.targetLanguage.shortBadge) · \(profile.tone.shortLabel)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Button(role: .destructive) {
+                                    store.removeProfile(forBundleID: profile.bundleIdentifier)
+                                } label: {
+                                    Image(systemName: "xmark.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .padding(14)
+                    .background(Color.primary.opacity(0.035))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("快捷键速查表")
@@ -685,6 +888,7 @@ private struct InputMemoryTabView: View {
     @State private var newPinyin: String = ""
     @State private var newWord: String = ""
     @State private var showClearConfirm: Bool = false
+    @State private var backupStatusMessage: String?
 
     private let segmenter = PinyinSegmenter()
 
@@ -724,11 +928,29 @@ private struct InputMemoryTabView: View {
                 Spacer()
                 TextField("搜索词语或拼音...", text: $searchText)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
+                    .frame(width: 150)
+                Button("导出备份") {
+                    exportBackup()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("导出个人输入记忆、术语词库与应用偏好为 JSON 文件（不含 API Key）")
+                Button("导入恢复") {
+                    importBackup()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 Button("清空记忆", role: .destructive) {
                     showClearConfirm = true
                 }
+                .controlSize(.small)
                 .disabled(entries.isEmpty && bigramCount == 0)
+            }
+
+            if let backupStatusMessage {
+                Text(backupStatusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             // Manual custom word + pin bar
@@ -843,6 +1065,48 @@ private struct InputMemoryTabView: View {
         newPinyin = ""
         newWord = ""
         reload()
+    }
+
+    private func exportBackup() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "TransKey-Backup.json"
+        panel.title = "导出 TransKey 个人记忆与术语备份"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data = try TransKeyBackupStore.exportJSON(
+                lexicon: PinyinLexicon.shared,
+                glossary: store.glossary,
+                appProfiles: store.appProfiles
+            )
+            try data.write(to: url, options: .atomic)
+            backupStatusMessage = "已导出备份至 \(url.lastPathComponent)（含输入记忆、术语库与应用偏好，不含 API Key）"
+        } catch {
+            backupStatusMessage = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importBackup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.title = "导入 TransKey 个人记忆与术语备份"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data = try Data(contentsOf: url)
+            let archive = try TransKeyBackupStore.decodeJSON(data)
+            let summary = TransKeyBackupStore.importArchive(
+                archive,
+                into: PinyinLexicon.shared,
+                settings: store
+            )
+            reload()
+            backupStatusMessage = "导入成功：合并 \(summary.importedMemoryEntries) 条输入记忆、\(summary.importedGlossaryEntries) 条术语、\(summary.importedAppProfiles) 个应用偏好"
+        } catch {
+            backupStatusMessage = "导入失败：\(error.localizedDescription)"
+        }
     }
 }
 
