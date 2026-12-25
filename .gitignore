@@ -1,0 +1,5 @@
+.build/
+build/
+TransKey.xcodeproj/
+.DS_Store
+*.xcuserstate

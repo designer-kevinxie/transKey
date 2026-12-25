@@ -1,0 +1,653 @@
+import AppKit
+import SwiftUI
+import TransKeyCore
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case playground = "实时体验"
+    case engines = "翻译引擎"
+    case input = "输入与快捷键"
+    case glossary = "术语词库"
+    case history = "翻译历史"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .playground: return "sparkles.rectangle.stack"
+        case .engines: return "cpu"
+        case .input: return "keyboard"
+        case .glossary: return "book.closed"
+        case .history: return "clock.arrow.circlepath"
+        }
+    }
+}
+
+struct SettingsView: View {
+    @Bindable var store: SettingsStore
+    @State private var selectedTab: SettingsTab = .playground
+
+    var body: some View {
+        NavigationSplitView {
+            List(SettingsTab.allCases, selection: $selectedTab) { tab in
+                Label(tab.rawValue, systemImage: tab.icon)
+                    .tag(tab)
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 170, ideal: 185, max: 210)
+        } detail: {
+            Group {
+                switch selectedTab {
+                case .playground:
+                    PlaygroundTabView(store: store)
+                case .engines:
+                    EnginesTabView(store: store)
+                case .input:
+                    InputSettingsTabView(store: store)
+                case .glossary:
+                    GlossaryTabView(store: store)
+                case .history:
+                    HistoryTabView(store: store)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+// MARK: - 1. Live Playground Tab
+
+private struct PlaygroundTabView: View {
+    @Bindable var store: SettingsStore
+    @State private var sampleText: String = "明天下午三点我们开会确认一下新功能的上线时间。"
+    @State private var targetLanguage: TargetLanguage = .english
+    @State private var tone: TranslationTone = .natural
+    @State private var isTranslating = false
+    @State private var result: TranslationResult?
+    @State private var errorMessage: String?
+    @State private var copiedId: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // Hero header
+                HStack(alignment: .center, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.accentColor.gradient)
+                            .frame(width: 44, height: 44)
+                        Text("译")
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("TransKey 译键")
+                            .font(.title2.bold())
+                        Text("原生 macOS 实时翻译输入法 · 支持中→英、中→日、英→日与语气切换")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                // Quick test box
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("实时翻译测试台")
+                            .font(.headline)
+                        Spacer()
+                        Picker("目标语言", selection: $targetLanguage) {
+                            ForEach(TargetLanguage.allCases) { lang in
+                                Text("\(lang.flag) \(lang.displayName)").tag(lang)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 190)
+
+                        Picker("语气", selection: $tone) {
+                            ForEach(TranslationTone.allCases) { t in
+                                Text(t.shortLabel).tag(t)
+                            }
+                        }
+                        .frame(width: 110)
+                    }
+
+                    TextEditor(text: $sampleText)
+                        .font(.system(size: 14))
+                        .frame(height: 76)
+                        .padding(6)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                        )
+
+                    HStack {
+                        Button("示例：会议") {
+                            sampleText = "明天下午三点我们开会确认一下新功能的上线时间。"
+                            runTest()
+                        }
+                        .buttonStyle(.link)
+                        Button("示例：旅行日语") {
+                            sampleText = "请问去新宿站怎么走？我想买一张新干线车票。"
+                            targetLanguage = .japanese
+                            runTest()
+                        }
+                        .buttonStyle(.link)
+                        Button("示例：英译日") {
+                            sampleText = "Could we push the PRD review to Thursday afternoon?"
+                            targetLanguage = .japanese
+                            runTest()
+                        }
+                        .buttonStyle(.link)
+
+                        Spacer()
+
+                        Button {
+                            runTest()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isTranslating {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                }
+                                Text("立即翻译")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isTranslating || sampleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.035))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                // Results card
+                if let errorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(errorMessage).font(.subheadline)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else if let result {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("翻译结果")
+                                .font(.headline)
+                            Spacer()
+                            Text("\(result.engineUsed.displayName) · \(result.fromCache ? "缓存命中" : "\(result.latencyMs)ms")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        ForEach(result.candidates) { item in
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.text)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .textSelection(.enabled)
+                                    if let reading = item.reading, !reading.isEmpty {
+                                        Text(reading)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                Spacer()
+                                if let style = item.styleLabel {
+                                    Text(style)
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.accentColor.opacity(0.12))
+                                        .foregroundStyle(Color.accentColor)
+                                        .clipShape(Capsule())
+                                }
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(item.text, forType: .string)
+                                    copiedId = item.id
+                                } label: {
+                                    Image(systemName: copiedId == item.id ? "checkmark" : "doc.on.doc")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("复制译文")
+                            }
+                            .padding(10)
+                            .background(Color(nsColor: .controlBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                    .padding(14)
+                    .background(Color.primary.opacity(0.035))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                // Quick activation guide
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("如何在系统中启用 TransKey 输入法")
+                        .font(.headline)
+                    Text("1. 打开「系统设置」→「键盘」→「文字输入」→ 点击「编辑...」")
+                        .font(.subheadline)
+                    Text("2. 点击左下角「+」，在「中文（简体）」下选择「TransKey 译键」（译英文 / 译日文）")
+                        .font(.subheadline)
+                    Text("3. 在任意应用（微信、Slack、VS Code、Safari）切换至 TransKey，输入拼音后直接按 Return 即可上屏译文，按 Tab 秒切英/日！")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .padding(22)
+        }
+        .onAppear {
+            targetLanguage = store.defaultTargetLanguage
+            tone = store.defaultTone
+        }
+    }
+
+    private func runTest() {
+        let text = sampleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        isTranslating = true
+        errorMessage = nil
+        let cfg = store.snapshot
+        let lang = targetLanguage
+        let selectedTone = tone
+
+        Task {
+            do {
+                let res = try await TranslationRouter.shared.translate(
+                    text: text,
+                    target: lang,
+                    tone: selectedTone,
+                    configuration: cfg
+                )
+                await MainActor.run {
+                    self.result = res
+                    self.isTranslating = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.errorMessage = error.localizedDescription
+                    self.isTranslating = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 2. Engines Tab
+
+private struct EnginesTabView: View {
+    @Bindable var store: SettingsStore
+    @State private var cacheCleared = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("翻译引擎配置")
+                    .font(.title2.bold())
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("首选翻译引擎", selection: $store.preferredEngine) {
+                        ForEach(TranslationEngineKind.allCases) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Text(store.preferredEngine.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 12) {
+                        Label(
+                            AppleIntelligenceEngine.isAvailableOnThisMac
+                                ? "Apple Intelligence 端侧模型：可用"
+                                : "Apple Intelligence 端侧模型：未启用/不支持",
+                            systemImage: AppleIntelligenceEngine.isAvailableOnThisMac
+                                ? "checkmark.seal.fill"
+                                : "info.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(AppleIntelligenceEngine.isAvailableOnThisMac ? .green : .secondary)
+
+                        Spacer()
+
+                        Button(cacheCleared ? "已清空缓存" : "清空翻译缓存") {
+                            Task {
+                                await TranslationRouter.shared.clearCache()
+                                await MainActor.run { cacheCleared = true }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.035))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                // Apple Offline Translation Language Pack Manager
+                AppleLanguagePackManagerView()
+
+                // OpenAI / DeepSeek / Gemini / Groq / Ollama
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("OpenAI 兼容大模型 (支持多候选 + 语气 + 日语读音)")
+                            .font(.headline)
+                        Spacer()
+                    }
+
+                    // Quick provider presets
+                    HStack(spacing: 6) {
+                        Text("快速预设:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(OpenAIProviderPreset.presets) { preset in
+                            Button(preset.name) {
+                                store.applyPreset(preset)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                        GridRow {
+                            Text("API Base URL").font(.subheadline).frame(width: 96, alignment: .trailing)
+                            TextField("https://api.openai.com/v1", text: $store.openAIBaseURL)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        GridRow {
+                            Text("模型名称").font(.subheadline).frame(width: 96, alignment: .trailing)
+                            TextField("gpt-4.1-mini", text: $store.openAIModel)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        GridRow {
+                            Text("API Key").font(.subheadline).frame(width: 96, alignment: .trailing)
+                            SecureField("保存在 macOS 钥匙串中（本机 Ollama 可留空）", text: $store.openAIAPIKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.035))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                // DeepL
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("DeepL API (支持日语敬语/口语映射)")
+                        .font(.headline)
+
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                        GridRow {
+                            Text("DeepL Key").font(.subheadline).frame(width: 96, alignment: .trailing)
+                            SecureField("保存在 macOS 钥匙串中（Free Key 以 :fx 结尾）", text: $store.deepLAPIKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        GridRow {
+                            Text("").frame(width: 96)
+                            Toggle("使用 DeepL Pro 接口 (api.deepl.com)", isOn: $store.deepLUseProEndpoint)
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.035))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .padding(22)
+        }
+    }
+}
+
+// MARK: - 3. Input & Shortcuts Tab
+
+private struct InputSettingsTabView: View {
+    @Bindable var store: SettingsStore
+
+    private let shortcuts: [(String, String)] = [
+        ("Return", "直接上屏当前选中的译文"),
+        ("Shift + Return", "上屏原始输入内容（不翻译）"),
+        ("Tab", "在 🇺🇸 英语 ↔ 🇯🇵 日语 之间瞬间切换并重译"),
+        ("Shift + Tab", "循环切换语气（自然 → 敬语 → 口语 → 简洁）"),
+        ("Space / 1-5", "选定拼音候选词继续拼接长句"),
+        ("⌘1 / ⌘2 / ⌘3", "直接上屏第 1 / 2 / 3 条译文候选"),
+        ("↑ / ↓", "上下切换多条译文候选"),
+        ("轻按 Shift 或 ⌥Space", "在「中文拼音」与「直接输入翻译 (EN→JA)」间切换"),
+        ("Esc", "清空当前输入并隐藏悬浮窗")
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("输入体验与快捷键")
+                    .font(.title2.bold())
+
+                Form {
+                    Picker("默认目标语言", selection: $store.defaultTargetLanguage) {
+                        ForEach(TargetLanguage.allCases) { lang in
+                            Text("\(lang.flag) \(lang.displayName)").tag(lang)
+                        }
+                    }
+
+                    Picker("默认翻译语气", selection: $store.defaultTone) {
+                        ForEach(TranslationTone.allCases) { tone in
+                            Text(tone.displayName).tag(tone)
+                        }
+                    }
+
+                    Toggle("输入时自动实时预览译文", isOn: $store.autoLiveTranslate)
+
+                    if store.autoLiveTranslate {
+                        HStack {
+                            Text("实时翻译防抖延迟")
+                            Spacer()
+                            Slider(
+                                value: Binding(
+                                    get: { Double(store.liveTranslateDebounceMs) },
+                                    set: { store.liveTranslateDebounceMs = Int($0) }
+                                ),
+                                in: 120...600,
+                                step: 20
+                            )
+                            .frame(width: 180)
+                            Text("\(store.liveTranslateDebounceMs) ms")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 52, alignment: .trailing)
+                        }
+                    }
+
+                    Toggle("日语译文下方显示读音（假名 / 罗马音）", isOn: $store.showJapaneseReading)
+                    Toggle("启用模糊拼音（zh/z, ch/c, sh/s, in/ing 等）", isOn: $store.fuzzyPinyinEnabled)
+                    Toggle("中文拼音模式自动转换中文标点", isOn: $store.smartPunctuationEnabled)
+                }
+                .formStyle(.grouped)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("快捷键速查表")
+                        .font(.headline)
+                    ForEach(shortcuts, id: \.0) { key, desc in
+                        HStack {
+                            Text(key)
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .frame(width: 155, alignment: .leading)
+                            Text(desc)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.035))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .padding(22)
+        }
+    }
+}
+
+// MARK: - 4. Glossary Tab
+
+private struct GlossaryTabView: View {
+    @Bindable var store: SettingsStore
+    @State private var newSource = ""
+    @State private var newEnglish = ""
+    @State private var newJapanese = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("专业术语锁定词库")
+                    .font(.title2.bold())
+                Text("添加固定术语映射，确保产品名、技术词、团队黑话在所有翻译引擎中保持一致。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Add row
+            HStack(spacing: 8) {
+                TextField("源词（如：需求评审）", text: $newSource)
+                    .textFieldStyle(.roundedBorder)
+                TextField("英语译文（PRD review）", text: $newEnglish)
+                    .textFieldStyle(.roundedBorder)
+                TextField("日语译文（仕様レビュー）", text: $newJapanese)
+                    .textFieldStyle(.roundedBorder)
+                Button("添加") {
+                    let src = newSource.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !src.isEmpty else { return }
+                    store.glossary.insert(
+                        GlossaryEntry(
+                            sourceTerm: src,
+                            englishTarget: newEnglish.trimmingCharacters(in: .whitespacesAndNewlines),
+                            japaneseTarget: newJapanese.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ),
+                        at: 0
+                    )
+                    newSource = ""
+                    newEnglish = ""
+                    newJapanese = ""
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(newSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            List {
+                ForEach(store.glossary) { entry in
+                    HStack {
+                        Text(entry.sourceTerm)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 140, alignment: .leading)
+                        Text("EN: \(entry.englishTarget.isEmpty ? "—" : entry.englishTarget)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("JA: \(entry.japaneseTarget.isEmpty ? "—" : entry.japaneseTarget)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(role: .destructive) {
+                            store.glossary.removeAll { $0.id == entry.id }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .padding(22)
+    }
+}
+
+// MARK: - 5. History Tab
+
+private struct HistoryTabView: View {
+    @Bindable var store: SettingsStore
+    @State private var searchText = ""
+
+    private var filtered: [HistoryRecord] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return store.history }
+        return store.history.filter {
+            $0.sourceText.localizedCaseInsensitiveContains(q) ||
+            $0.translatedText.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("最近翻译记录")
+                    .font(.title2.bold())
+                Spacer()
+                TextField("搜索历史...", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 200)
+                Button("清空", role: .destructive) {
+                    store.clearHistory()
+                }
+                .disabled(store.history.isEmpty)
+            }
+
+            if filtered.isEmpty {
+                ContentUnavailableView(
+                    "暂无翻译记录",
+                    systemImage: "clock",
+                    description: Text("使用 TransKey 上屏译文后，最近的翻译记录会保存在这里方便回看与复制。")
+                )
+            } else {
+                List(filtered) { item in
+                    HStack(alignment: .top, spacing: 10) {
+                        Text(item.targetLanguage.flag)
+                            .font(.title3)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.translatedText)
+                                .font(.subheadline.weight(.medium))
+                                .textSelection(.enabled)
+                            if let reading = item.reading, !reading.isEmpty {
+                                Text(reading)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("原文：\(item.sourceText)")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(item.engineUsed.shortBadge)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(item.translatedText, forType: .string)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("复制译文")
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(22)
+    }
+}

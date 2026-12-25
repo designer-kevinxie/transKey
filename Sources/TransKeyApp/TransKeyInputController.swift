@@ -1,0 +1,424 @@
+import AppKit
+import Carbon
+@preconcurrency import InputMethodKit
+import TransKeyCore
+
+/// Bridges non-Sendable Objective-C IMK callbacks safely across `MainActor.assumeIsolated`
+/// (InputMethodKit always delivers IMKInputController events on the main thread).
+private struct MainThreadBox<T>: @unchecked Sendable {
+    let value: T
+}
+
+/// Native macOS InputMethodKit controller bridging keystrokes & active client apps to `TransKeySessionEngine`.
+@objc(TransKeyInputController)
+final class TransKeyInputController: IMKInputController, @unchecked Sendable {
+    private static let enModeID = "com.transkey.inputmethod.TransKey.en"
+    private static let jaModeID = "com.transkey.inputmethod.TransKey.ja"
+
+    private let engine: TransKeySessionEngine
+    private weak var activeClient: (any IMKTextInput)?
+
+    /// Tracks tap-Shift gesture (pressing & releasing Shift alone toggles Pinyin <-> Direct mode).
+    private var shiftPressedAlone: Bool = false
+
+    override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
+        let sessionEngine = MainActor.assumeIsolated {
+            TransKeySessionEngine()
+        }
+        self.engine = sessionEngine
+        super.init(server: server, delegate: delegate, client: inputClient)
+
+        let boxedClient = MainThreadBox(value: inputClient as? any IMKTextInput)
+        MainActor.assumeIsolated {
+            self.activeClient = boxedClient.value
+            self.wireCallbacks()
+        }
+    }
+
+    @MainActor
+    private func resolvedClient() -> (any IMKTextInput)? {
+        if let activeClient { return activeClient }
+        return self.client()
+    }
+
+    @MainActor
+    private func wireCallbacks() {
+        engine.onAsyncAction = { [weak self] action in
+            guard let self else { return }
+            self.apply(action: action, to: self.resolvedClient())
+        }
+    }
+
+    // MARK: - IMK Lifecycle
+
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        let boxedSender = MainThreadBox(value: sender as? any IMKTextInput)
+        MainActor.assumeIsolated {
+            self.activeClient = boxedSender.value
+            CandidatePanelController.shared.bind(
+                hud: engine.hud,
+                onSelectPinyin: { [weak self] idx in
+                    guard let self else { return }
+                    let action = self.engine.selectPinyinCandidate(at: idx)
+                    self.apply(action: action, to: self.resolvedClient())
+                },
+                onSelectTranslation: { [weak self] idx in
+                    guard let self else { return }
+                    let action = self.engine.commitTranslationCandidate(at: idx)
+                    self.apply(action: action, to: self.resolvedClient())
+                },
+                onToggleLanguage: { [weak self] in
+                    guard let self else { return }
+                    self.engine.setTargetLanguage(self.engine.currentTargetLanguage.toggled)
+                    self.updateUI(for: self.resolvedClient())
+                },
+                onCycleTone: { [weak self] in
+                    guard let self else { return }
+                    self.engine.setTone(self.engine.currentTone.next)
+                    self.updateUI(for: self.resolvedClient())
+                },
+                onToggleTypingMode: { [weak self] in
+                    guard let self else { return }
+                    self.engine.toggleTypingMode()
+                    self.updateUI(for: self.resolvedClient())
+                },
+                onOpenSettings: {
+                    SettingsWindowController.shared.showWindow()
+                }
+            )
+            if engine.isComposing {
+                updateUI(for: self.activeClient)
+            }
+        }
+    }
+
+    override func deactivateServer(_ sender: Any!) {
+        let boxedSender = MainThreadBox(value: sender as? any IMKTextInput)
+        MainActor.assumeIsolated {
+            let textClient = boxedSender.value ?? self.activeClient
+            if let remaining = engine.commitExternalAndReset(), !remaining.isEmpty {
+                insertFinalText(remaining, into: textClient)
+            }
+            CandidatePanelController.shared.hide()
+        }
+        super.deactivateServer(sender)
+    }
+
+    override func commitComposition(_ sender: Any!) {
+        let boxedSender = MainThreadBox(value: sender as? any IMKTextInput)
+        MainActor.assumeIsolated {
+            let textClient = boxedSender.value ?? self.activeClient
+            if let remaining = engine.commitExternalAndReset(), !remaining.isEmpty {
+                insertFinalText(remaining, into: textClient)
+            }
+            CandidatePanelController.shared.hide()
+        }
+    }
+
+    override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
+        super.setValue(value, forTag: tag, client: sender)
+        guard let modeString = value as? String else { return }
+        let boxedSender = MainThreadBox(value: sender as? any IMKTextInput)
+        MainActor.assumeIsolated {
+            self.activeClient = boxedSender.value
+            if modeString == Self.enModeID {
+                engine.setTargetLanguage(.english)
+            } else if modeString == Self.jaModeID {
+                engine.setTargetLanguage(.japanese)
+            }
+            if engine.isComposing {
+                updateUI(for: self.activeClient)
+            }
+        }
+    }
+
+    // MARK: - Key Event Handling
+
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
+        return Int(mask.rawValue)
+    }
+
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event else { return false }
+        let boxedEvent = MainThreadBox(value: event)
+        let boxedSender = MainThreadBox(value: sender as? any IMKTextInput)
+
+        return MainActor.assumeIsolated {
+            let ev = boxedEvent.value
+            let textClient = boxedSender.value ?? self.activeClient
+            self.activeClient = textClient
+
+            // Handle tap-Shift (press and release Shift alone to toggle Pinyin <-> Direct mode)
+            if ev.type == .flagsChanged {
+                let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let isShiftKey = (ev.keyCode == 56 || ev.keyCode == 60)
+                if isShiftKey {
+                    if flags == .shift {
+                        shiftPressedAlone = true
+                    } else if flags.isEmpty && shiftPressedAlone {
+                        shiftPressedAlone = false
+                        engine.toggleTypingMode()
+                        if engine.isComposing {
+                            updateUI(for: textClient)
+                        }
+                        return true
+                    } else {
+                        shiftPressedAlone = false
+                    }
+                } else {
+                    shiftPressedAlone = false
+                }
+                return false
+            }
+
+            guard ev.type == .keyDown else { return false }
+            shiftPressedAlone = false
+
+            let sessionEvent = convert(ev)
+            let action = engine.handleKeyEvent(sessionEvent)
+            apply(action: action, to: textClient)
+            return action != .passThrough
+        }
+    }
+
+    // MARK: - Native Input Method Menu
+
+    override func menu() -> NSMenu! {
+        MainActor.assumeIsolated {
+            MainThreadBox(value: buildMenu())
+        }.value
+    }
+
+    @MainActor
+    private func buildMenu() -> NSMenu {
+        let menu = NSMenu(title: "TransKey 译键")
+
+        let header = NSMenuItem(title: "TransKey 译键 · 快速翻译输入法", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+
+        // Target Language
+        let enItem = NSMenuItem(
+            title: "翻译为英语 (English)",
+            action: #selector(selectEnglishMode),
+            keyEquivalent: ""
+        )
+        enItem.target = self
+        enItem.state = engine.currentTargetLanguage == .english ? .on : .off
+        menu.addItem(enItem)
+
+        let jaItem = NSMenuItem(
+            title: "翻译为日语 (日本語)",
+            action: #selector(selectJapaneseMode),
+            keyEquivalent: ""
+        )
+        jaItem.target = self
+        jaItem.state = engine.currentTargetLanguage == .japanese ? .on : .off
+        menu.addItem(jaItem)
+
+        menu.addItem(.separator())
+
+        // Typing Mode
+        let pinyinItem = NSMenuItem(
+            title: "中文拼音输入模式",
+            action: #selector(selectPinyinMode),
+            keyEquivalent: ""
+        )
+        pinyinItem.target = self
+        pinyinItem.state = engine.currentTypingMode == .chinesePinyin ? .on : .off
+        menu.addItem(pinyinItem)
+
+        let directItem = NSMenuItem(
+            title: "直接输入翻译模式 (EN→JA 等)",
+            action: #selector(selectDirectMode),
+            keyEquivalent: ""
+        )
+        directItem.target = self
+        directItem.state = engine.currentTypingMode == .directTranslate ? .on : .off
+        menu.addItem(directItem)
+
+        let pauseItem = NSMenuItem(
+            title: "暂停翻译 (原文直出)",
+            action: #selector(selectPassthroughMode),
+            keyEquivalent: ""
+        )
+        pauseItem.target = self
+        pauseItem.state = engine.currentTypingMode == .passthrough ? .on : .off
+        menu.addItem(pauseItem)
+
+        menu.addItem(.separator())
+
+        // Tone submenu
+        let toneMenu = NSMenu(title: "翻译语气")
+        for tone in TranslationTone.allCases {
+            let item = NSMenuItem(
+                title: tone.displayName,
+                action: #selector(selectToneFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = tone.rawValue
+            item.state = engine.currentTone == tone ? .on : .off
+            toneMenu.addItem(item)
+        }
+        let toneRoot = NSMenuItem(title: "翻译语气 (\(engine.currentTone.shortLabel))", action: nil, keyEquivalent: "")
+        toneRoot.submenu = toneMenu
+        menu.addItem(toneRoot)
+
+        menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(
+            title: "偏好设置与实时体验...",
+            action: #selector(openPreferences),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        return menu
+    }
+
+    @objc private func selectEnglishMode() {
+        MainActor.assumeIsolated {
+            engine.setTargetLanguage(.english)
+            SettingsStore.shared.defaultTargetLanguage = .english
+        }
+    }
+
+    @objc private func selectJapaneseMode() {
+        MainActor.assumeIsolated {
+            engine.setTargetLanguage(.japanese)
+            SettingsStore.shared.defaultTargetLanguage = .japanese
+        }
+    }
+
+    @objc private func selectPinyinMode() {
+        MainActor.assumeIsolated { engine.setTypingMode(.chinesePinyin) }
+    }
+
+    @objc private func selectDirectMode() {
+        MainActor.assumeIsolated { engine.setTypingMode(.directTranslate) }
+    }
+
+    @objc private func selectPassthroughMode() {
+        MainActor.assumeIsolated { engine.setTypingMode(.passthrough) }
+    }
+
+    @objc private func selectToneFromMenu(_ sender: NSMenuItem) {
+        let raw = MainThreadBox(value: sender).value.representedObject as? String
+        guard let raw, let tone = TranslationTone(rawValue: raw) else { return }
+        MainActor.assumeIsolated {
+            engine.setTone(tone)
+            SettingsStore.shared.defaultTone = tone
+        }
+    }
+
+    @objc private func openPreferences() {
+        MainActor.assumeIsolated {
+            SettingsWindowController.shared.showWindow()
+        }
+    }
+
+    // MARK: - Applying Actions to IMKTextInput & HUD
+
+    @MainActor
+    private func apply(action: SessionAction, to client: (any IMKTextInput)?) {
+        switch action {
+        case .passThrough:
+            break
+
+        case .updateUI:
+            updateUI(for: client)
+
+        case .commit(let text, let record):
+            insertFinalText(text, into: client)
+            CandidatePanelController.shared.hide()
+            if let record {
+                SettingsStore.shared.appendHistory(record)
+            }
+
+        case .cancel:
+            clearMarkedText(in: client)
+            CandidatePanelController.shared.hide()
+        }
+    }
+
+    @MainActor
+    private func updateUI(for client: (any IMKTextInput)?) {
+        let marked = engine.markedText
+        if let client {
+            let attr = NSAttributedString(
+                string: marked,
+                attributes: [
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .markedClauseSegment: 0
+                ]
+            )
+            let range = NSRange(location: marked.utf16.count, length: 0)
+            let replaceRange = NSRange(location: NSNotFound, length: NSNotFound)
+            client.setMarkedText(attr, selectionRange: range, replacementRange: replaceRange)
+        }
+
+        if engine.isComposing {
+            let caretRect = resolveCaretRect(from: client)
+            CandidatePanelController.shared.show(near: caretRect)
+        } else {
+            CandidatePanelController.shared.hide()
+        }
+    }
+
+    @MainActor
+    private func insertFinalText(_ text: String, into client: (any IMKTextInput)?) {
+        guard let client else { return }
+        let replaceRange = NSRange(location: NSNotFound, length: NSNotFound)
+        client.insertText(text, replacementRange: replaceRange)
+    }
+
+    @MainActor
+    private func clearMarkedText(in client: (any IMKTextInput)?) {
+        guard let client else { return }
+        let replaceRange = NSRange(location: NSNotFound, length: NSNotFound)
+        client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: replaceRange)
+    }
+
+    @MainActor
+    private func resolveCaretRect(from client: (any IMKTextInput)?) -> NSRect {
+        var lineRect = NSRect.zero
+        if let client {
+            _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+            if lineRect.origin.x == 0 && lineRect.origin.y == 0 && lineRect.size == .zero {
+                let idx = max(0, engine.markedText.utf16.count - 1)
+                _ = client.attributes(forCharacterIndex: idx, lineHeightRectangle: &lineRect)
+            }
+        }
+
+        if lineRect.origin == .zero && lineRect.size == .zero {
+            let mouse = NSEvent.mouseLocation
+            return NSRect(x: mouse.x, y: mouse.y - 24, width: 2, height: 20)
+        }
+
+        if lineRect.height < 14 {
+            lineRect.size.height = 20
+        }
+        return lineRect
+    }
+
+    private func convert(_ event: NSEvent) -> SessionKeyEvent {
+        var mods: SessionKeyEvent.Modifiers = []
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.shift)   { mods.insert(.shift) }
+        if flags.contains(.control) { mods.insert(.control) }
+        if flags.contains(.option)  { mods.insert(.option) }
+        if flags.contains(.command) { mods.insert(.command) }
+
+        return SessionKeyEvent(
+            keyCode: event.keyCode,
+            characters: event.characters ?? "",
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+            modifiers: mods
+        )
+    }
+}

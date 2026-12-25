@@ -1,0 +1,777 @@
+import Foundation
+import Observation
+
+/// Lightweight, platform-agnostic key event representation for deterministic unit testing and IMK bridging.
+public struct SessionKeyEvent: Sendable, Equatable {
+    public struct Modifiers: OptionSet, Sendable, Equatable {
+        public let rawValue: UInt
+        public init(rawValue: UInt) { self.rawValue = rawValue }
+
+        public static let shift   = Modifiers(rawValue: 1 << 0)
+        public static let control = Modifiers(rawValue: 1 << 1)
+        public static let option  = Modifiers(rawValue: 1 << 2)
+        public static let command = Modifiers(rawValue: 1 << 3)
+    }
+
+    public let keyCode: UInt16
+    public let characters: String
+    public let charactersIgnoringModifiers: String
+    public let modifiers: Modifiers
+
+    public init(
+        keyCode: UInt16,
+        characters: String = "",
+        charactersIgnoringModifiers: String? = nil,
+        modifiers: Modifiers = []
+    ) {
+        self.keyCode = keyCode
+        self.characters = characters
+        self.charactersIgnoringModifiers = charactersIgnoringModifiers ?? characters
+        self.modifiers = modifiers
+    }
+}
+
+/// Standard macOS virtual key codes used by the IME state machine.
+public enum MacKeyCode {
+    public static let returnKey: UInt16 = 36
+    public static let keypadEnter: UInt16 = 76
+    public static let tab: UInt16 = 48
+    public static let space: UInt16 = 49
+    public static let backspace: UInt16 = 51
+    public static let escape: UInt16 = 53
+    public static let leftArrow: UInt16 = 123
+    public static let rightArrow: UInt16 = 124
+    public static let downArrow: UInt16 = 125
+    public static let upArrow: UInt16 = 126
+    public static let minus: UInt16 = 27
+    public static let equal: UInt16 = 24
+}
+
+/// Live translation state rendered in the floating HUD.
+public enum TranslationHUDState: Equatable, Sendable {
+    case idle
+    case translating
+    case ready(TranslationResult)
+    case error(String)
+}
+
+/// Actions emitted by `TransKeySessionEngine` back to `IMKInputController` (or a test harness).
+public enum SessionAction: Equatable, Sendable {
+    /// Pass event untouched to the host application.
+    case passThrough
+    /// Consume event; update inline marked text and refresh HUD.
+    case updateUI
+    /// Commit final text into the host application and clear/hide HUD.
+    case commit(text: String, historyRecord: HistoryRecord?)
+    /// Cancel composition and dismiss HUD.
+    case cancel
+}
+
+/// Observable snapshot of the floating HUD view model.
+@MainActor
+@Observable
+public final class HUDViewModel {
+    public var isVisible: Bool = false
+    public var typingMode: TypingMode = .chinesePinyin
+    public var targetLanguage: TargetLanguage = .english
+    public var tone: TranslationTone = .natural
+
+    public var composedText: String = ""
+    public var formattedPinyin: String = ""
+    public var pinyinPageCandidates: [PinyinCandidate] = []
+    public var selectedPinyinIndex: Int = 0
+    public var pinyinPage: Int = 0
+    public var pinyinTotalPages: Int = 0
+
+    public var translationState: TranslationHUDState = .idle
+    public var selectedTranslationIndex: Int = 0
+    public var isPendingCommit: Bool = false
+
+    public var effectiveSourcePreview: String {
+        if let active = pinyinPageCandidates[safe: selectedPinyinIndex] {
+            return composedText + active.text
+        }
+        return composedText + formattedPinyin.replacingOccurrences(of: "'", with: "")
+    }
+
+    public init() {}
+}
+
+/// Pure, testable IME session controller coordinating built-in Pinyin composition,
+/// direct text buffering, debounced live translation, tone/language toggling, and commits.
+@MainActor
+public final class TransKeySessionEngine {
+    public let hud: HUDViewModel
+    public var onAsyncAction: ((SessionAction) -> Void)?
+
+    private let pinyinEngine: PinyinEngine
+    private let translator: any TranslationServiceProtocol
+    private let configProvider: @MainActor () -> TransKeyConfiguration
+
+    private var composedText: String = ""
+    private var rawPinyin: String = ""
+    private var pinyinQuery: PinyinQueryResult = .empty
+    private var pinyinPage: Int = 0
+    private var selectedPinyinIndex: Int = 0
+    private let pageSize = 5
+
+    private var typingMode: TypingMode = .chinesePinyin
+    private var targetLanguage: TargetLanguage
+    private var tone: TranslationTone
+
+    private var translationState: TranslationHUDState = .idle
+    private var selectedTranslationIndex: Int = 0
+    private var lastTranslatedSource: String = ""
+    private var lastTranslatedTarget: TargetLanguage?
+    private var lastTranslatedTone: TranslationTone?
+
+    private var translationTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    private var commitOnTranslationReady: Bool = false
+
+    public init(
+        hud: HUDViewModel = HUDViewModel(),
+        pinyinEngine: PinyinEngine = PinyinEngine(),
+        translator: any TranslationServiceProtocol = TranslationRouter.shared,
+        configProvider: @escaping @MainActor () -> TransKeyConfiguration = { SettingsStore.shared.snapshot }
+    ) {
+        self.hud = hud
+        self.pinyinEngine = pinyinEngine
+        self.translator = translator
+        self.configProvider = configProvider
+
+        let initialConfig = configProvider()
+        self.targetLanguage = initialConfig.defaultTargetLanguage
+        self.tone = initialConfig.defaultTone
+        syncHUD()
+    }
+
+    public var isComposing: Bool {
+        !composedText.isEmpty || !rawPinyin.isEmpty
+    }
+
+    public var markedText: String {
+        guard isComposing else { return "" }
+        if !rawPinyin.isEmpty {
+            let preview = currentSelectedPinyinCandidate?.text ?? rawPinyin
+            return composedText + preview
+        }
+        return composedText
+    }
+
+    public var currentTargetLanguage: TargetLanguage { targetLanguage }
+    public var currentTone: TranslationTone { tone }
+    public var currentTypingMode: TypingMode { typingMode }
+
+    public func setTargetLanguage(_ language: TargetLanguage) {
+        guard targetLanguage != language else { return }
+        targetLanguage = language
+        if isComposing {
+            scheduleTranslation(immediate: true)
+        }
+        syncHUD()
+    }
+
+    public func setTone(_ newTone: TranslationTone) {
+        guard tone != newTone else { return }
+        tone = newTone
+        if isComposing {
+            scheduleTranslation(immediate: true)
+        }
+        syncHUD()
+    }
+
+    public func setTypingMode(_ mode: TypingMode) {
+        if mode == .passthrough && isComposing {
+            resetBuffer()
+        }
+        typingMode = mode
+        syncHUD()
+    }
+
+    public func toggleTypingMode() {
+        // If user had raw pinyin, flush top candidate into composedText before switching to direct mode
+        if typingMode == .chinesePinyin && !rawPinyin.isEmpty {
+            if let top = currentSelectedPinyinCandidate {
+                composedText += top.text
+            } else {
+                composedText += rawPinyin
+            }
+            clearPinyinState()
+        }
+        typingMode = typingMode.nextActive
+        if isComposing {
+            scheduleTranslation(immediate: false)
+        }
+        syncHUD()
+    }
+
+    /// Forces all pending composition to clear (e.g. when client deactivates or commits externally).
+    public func commitExternalAndReset() -> String? {
+        guard isComposing else { return nil }
+        let fallbackText: String
+        if case .ready(let res) = translationState,
+           let candidate = res.candidates[safe: selectedTranslationIndex] {
+            fallbackText = candidate.text
+        } else {
+            fallbackText = effectiveSourceText
+        }
+        resetBuffer()
+        syncHUD()
+        return fallbackText
+    }
+
+    public func reset() {
+        resetBuffer()
+        syncHUD()
+    }
+
+    /// Click handler from HUD UI to pick a Pinyin candidate directly.
+    public func selectPinyinCandidate(at pageIndex: Int) -> SessionAction {
+        let globalIndex = pinyinPage * pageSize + pageIndex
+        guard let candidate = pinyinQuery.candidates[safe: globalIndex] else {
+            return .updateUI
+        }
+        acceptPinyinCandidate(candidate)
+        syncHUD()
+        return .updateUI
+    }
+
+    /// Click handler from HUD UI to commit a specific translation candidate directly.
+    public func commitTranslationCandidate(at index: Int) -> SessionAction {
+        guard case .ready(let res) = translationState,
+              let candidate = res.candidates[safe: index] else {
+            return .updateUI
+        }
+        let record = makeHistoryRecord(from: res, chosen: candidate)
+        resetBuffer()
+        syncHUD()
+        return .commit(text: candidate.text, historyRecord: record)
+    }
+
+    // MARK: - Main Keystroke Handler
+
+    public func handleKeyEvent(_ event: SessionKeyEvent) -> SessionAction {
+        if typingMode == .passthrough {
+            return .passThrough
+        }
+
+        let mods = event.modifiers
+
+        // 1. Handle Command shortcuts carefully
+        if mods.contains(.command) {
+            if isComposing {
+                // Cmd+1 / Cmd+2 / Cmd+3 -> directly commit translation candidate #1..#3
+                if let digit = Int(event.charactersIgnoringModifiers), (1...3).contains(digit) {
+                    if case .ready(let res) = translationState,
+                       let chosen = res.candidates[safe: digit - 1] {
+                        let record = makeHistoryRecord(from: res, chosen: chosen)
+                        resetBuffer()
+                        syncHUD()
+                        return .commit(text: chosen.text, historyRecord: record)
+                    }
+                }
+                // Cmd+Return -> commit translation (or wait for in-flight translation)
+                if event.keyCode == MacKeyCode.returnKey || event.keyCode == MacKeyCode.keypadEnter {
+                    return handleReturnKey(commitOriginal: false)
+                }
+            }
+            // Never interfere with app shortcuts like Cmd+C, Cmd+V, Cmd+S, Cmd+Tab
+            return .passThrough
+        }
+
+        // Control shortcuts (except Ctrl+Space which toggles Pinyin <-> Direct mode)
+        if mods.contains(.control) {
+            if event.keyCode == MacKeyCode.space {
+                toggleTypingMode()
+                return .updateUI
+            }
+            return .passThrough
+        }
+
+        // Option+Space toggles Pinyin <-> Direct mode cleanly
+        if mods.contains(.option) && event.keyCode == MacKeyCode.space {
+            toggleTypingMode()
+            return .updateUI
+        }
+
+        // 2. When composing, handle navigation, commit, toggle, and editing keys
+        if isComposing {
+            switch event.keyCode {
+            case MacKeyCode.escape:
+                resetBuffer()
+                syncHUD()
+                return .cancel
+
+            case MacKeyCode.tab:
+                if mods.contains(.shift) {
+                    // Shift+Tab -> cycle tone (Natural -> Formal/Keigo -> Casual -> Concise)
+                    tone = tone.next
+                } else {
+                    // Tab -> instant toggle EN <-> JA!
+                    targetLanguage = targetLanguage.toggled
+                }
+                selectedTranslationIndex = 0
+                scheduleTranslation(immediate: true)
+                syncHUD()
+                return .updateUI
+
+            case MacKeyCode.returnKey, MacKeyCode.keypadEnter:
+                // Shift+Return -> commit raw original source text (escape hatch)
+                return handleReturnKey(commitOriginal: mods.contains(.shift))
+
+            case MacKeyCode.backspace:
+                handleBackspace()
+                syncHUD()
+                return isComposing ? .updateUI : .cancel
+
+            case MacKeyCode.upArrow:
+                if case .ready(let res) = translationState, res.candidates.count > 1 {
+                    selectedTranslationIndex = (selectedTranslationIndex - 1 + res.candidates.count) % res.candidates.count
+                    syncHUD()
+                    return .updateUI
+                }
+                return .updateUI
+
+            case MacKeyCode.downArrow:
+                if case .ready(let res) = translationState, res.candidates.count > 1 {
+                    selectedTranslationIndex = (selectedTranslationIndex + 1) % res.candidates.count
+                    syncHUD()
+                    return .updateUI
+                }
+                return .updateUI
+
+            case MacKeyCode.leftArrow:
+                if !rawPinyin.isEmpty {
+                    movePinyinSelection(delta: -1)
+                    syncHUD()
+                    return .updateUI
+                }
+                return .updateUI
+
+            case MacKeyCode.rightArrow:
+                if !rawPinyin.isEmpty {
+                    movePinyinSelection(delta: 1)
+                    syncHUD()
+                    return .updateUI
+                }
+                return .updateUI
+
+            case MacKeyCode.space:
+                if typingMode == .chinesePinyin && !rawPinyin.isEmpty {
+                    if let candidate = currentSelectedPinyinCandidate {
+                        acceptPinyinCandidate(candidate)
+                    } else {
+                        composedText += rawPinyin
+                        clearPinyinState()
+                    }
+                    scheduleTranslation(immediate: false)
+                    syncHUD()
+                    return .updateUI
+                } else {
+                    // In direct mode (or after Hanzi committed), Space inserts a space into the sentence buffer!
+                    composedText.append(" ")
+                    scheduleTranslation(immediate: false)
+                    syncHUD()
+                    return .updateUI
+                }
+
+            case MacKeyCode.minus where !rawPinyin.isEmpty:
+                if pinyinPage > 0 {
+                    pinyinPage -= 1
+                    selectedPinyinIndex = 0
+                    syncHUD()
+                }
+                return .updateUI
+
+            case MacKeyCode.equal where !rawPinyin.isEmpty:
+                let totalPages = max(1, (pinyinQuery.candidates.count + pageSize - 1) / pageSize)
+                if pinyinPage + 1 < totalPages {
+                    pinyinPage += 1
+                    selectedPinyinIndex = 0
+                    syncHUD()
+                }
+                return .updateUI
+
+            default:
+                break
+            }
+        }
+
+        // 3. Printable character handling
+        guard !event.characters.isEmpty else {
+            return .passThrough
+        }
+
+        // Ignore non-printable control characters
+        guard let scalar = event.characters.unicodeScalars.first, scalar.value >= 0x20 else {
+            return .passThrough
+        }
+
+        let ch = event.characters
+
+        switch typingMode {
+        case .chinesePinyin:
+            return handleChinesePinyinCharacter(ch, modifiers: mods)
+        case .directTranslate:
+            return handleDirectCharacter(ch)
+        case .passthrough:
+            return .passThrough
+        }
+    }
+
+    // MARK: - Character Modes
+
+    private func handleChinesePinyinCharacter(_ ch: String, modifiers: SessionKeyEvent.Modifiers) -> SessionAction {
+        // Digit 1..5 selects Pinyin candidate when rawPinyin is active
+        if !rawPinyin.isEmpty, let digit = Int(ch), (1...pageSize).contains(digit) {
+            let globalIndex = pinyinPage * pageSize + (digit - 1)
+            if let candidate = pinyinQuery.candidates[safe: globalIndex] {
+                acceptPinyinCandidate(candidate)
+                scheduleTranslation(immediate: false)
+                syncHUD()
+                return .updateUI
+            }
+        }
+
+        // Lowercase a-z or apostrophe builds Pinyin buffer
+        if ch.count == 1, let c = ch.first {
+            if (c >= "a" && c <= "z") || (c == "'" && !rawPinyin.isEmpty) {
+                rawPinyin.append(c)
+                refreshPinyinQuery()
+                scheduleTranslation(immediate: false)
+                syncHUD()
+                return .updateUI
+            }
+
+            // Uppercase letter while composing: flush pinyin & append English letter inline (supports mixed Chinese+API/URL!)
+            if c >= "A" && c <= "Z" {
+                if !rawPinyin.isEmpty {
+                    flushTopPinyinCandidate()
+                }
+                composedText.append(c)
+                scheduleTranslation(immediate: false)
+                syncHUD()
+                return .updateUI
+            }
+        }
+
+        // If already composing, digits or punctuation append into the sentence buffer
+        if isComposing {
+            if !rawPinyin.isEmpty {
+                flushTopPinyinCandidate()
+            }
+            let mapped = mapPunctuationIfNeeded(ch)
+            composedText.append(mapped)
+            scheduleTranslation(immediate: false)
+            syncHUD()
+            return .updateUI
+        }
+
+        // Not composing and user typed punctuation or digit (e.g. `,`, `.`, `1`): pass through cleanly!
+        return .passThrough
+    }
+
+    private func handleDirectCharacter(_ ch: String) -> SessionAction {
+        // Only start a direct-translation session on letters or digits (not stray spaces)
+        if !isComposing {
+            guard let first = ch.first, first.isLetter || first.isNumber else {
+                return .passThrough
+            }
+        }
+        composedText.append(ch)
+        scheduleTranslation(immediate: false)
+        syncHUD()
+        return .updateUI
+    }
+
+    // MARK: - Return / Backspace / Pinyin Selection
+
+    private func handleReturnKey(commitOriginal: Bool) -> SessionAction {
+        let source = effectiveSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else {
+            resetBuffer()
+            syncHUD()
+            return .cancel
+        }
+
+        // Shift+Return commits original source text untranslated
+        if commitOriginal {
+            resetBuffer()
+            syncHUD()
+            return .commit(text: source, historyRecord: nil)
+        }
+
+        // If we already have a fresh translation matching the exact current source/target/tone, commit instantly!
+        if case .ready(let result) = translationState,
+           lastTranslatedSource == source,
+           lastTranslatedTarget == targetLanguage,
+           lastTranslatedTone == tone,
+           let candidate = result.candidates[safe: selectedTranslationIndex] {
+            if !rawPinyin.isEmpty, let activePy = currentSelectedPinyinCandidate {
+                pinyinEngine.recordSelection(activePy)
+            }
+            let record = makeHistoryRecord(from: result, chosen: candidate)
+            resetBuffer()
+            syncHUD()
+            return .commit(text: candidate.text, historyRecord: record)
+        }
+
+        // Otherwise, fire immediate translation and commit automatically as soon as it resolves!
+        if !rawPinyin.isEmpty {
+            flushTopPinyinCandidate()
+        }
+        commitOnTranslationReady = true
+        scheduleTranslation(immediate: true)
+        syncHUD()
+        return .updateUI
+    }
+
+    private func handleBackspace() {
+        commitOnTranslationReady = false
+        if !rawPinyin.isEmpty {
+            rawPinyin.removeLast()
+            if rawPinyin.isEmpty {
+                clearPinyinState()
+            } else {
+                refreshPinyinQuery()
+            }
+        } else if !composedText.isEmpty {
+            composedText.removeLast()
+        }
+
+        if isComposing {
+            scheduleTranslation(immediate: false)
+        } else {
+            resetBuffer()
+        }
+    }
+
+    private func movePinyinSelection(delta: Int) {
+        let total = pinyinQuery.candidates.count
+        guard total > 0 else { return }
+        let currentGlobal = pinyinPage * pageSize + selectedPinyinIndex
+        let nextGlobal = max(0, min(total - 1, currentGlobal + delta))
+        pinyinPage = nextGlobal / pageSize
+        selectedPinyinIndex = nextGlobal % pageSize
+        scheduleTranslation(immediate: false)
+    }
+
+    private var currentSelectedPinyinCandidate: PinyinCandidate? {
+        let globalIndex = pinyinPage * pageSize + selectedPinyinIndex
+        return pinyinQuery.candidates[safe: globalIndex]
+    }
+
+    private func acceptPinyinCandidate(_ candidate: PinyinCandidate) {
+        composedText += candidate.text
+        pinyinEngine.recordSelection(candidate)
+        let remaining = pinyinEngine.remainingRawInput(afterConsuming: candidate.consumedSyllableCount, from: pinyinQuery)
+        if remaining.isEmpty {
+            clearPinyinState()
+        } else {
+            rawPinyin = remaining
+            refreshPinyinQuery()
+        }
+    }
+
+    private func flushTopPinyinCandidate() {
+        if let top = currentSelectedPinyinCandidate {
+            composedText += top.text
+            pinyinEngine.recordSelection(top)
+        } else {
+            composedText += rawPinyin
+        }
+        clearPinyinState()
+    }
+
+    private func refreshPinyinQuery() {
+        let fuzzy = configProvider().fuzzyPinyinEnabled
+        pinyinQuery = pinyinEngine.query(rawPinyin, fuzzy: fuzzy)
+        pinyinPage = 0
+        selectedPinyinIndex = 0
+    }
+
+    private func clearPinyinState() {
+        rawPinyin = ""
+        pinyinQuery = .empty
+        pinyinPage = 0
+        selectedPinyinIndex = 0
+    }
+
+    private func mapPunctuationIfNeeded(_ ch: String) -> String {
+        guard configProvider().smartPunctuationEnabled else { return ch }
+        switch ch {
+        case ",": return "，"
+        case ".": return "。"
+        case "?": return "？"
+        case "!": return "！"
+        case ":": return "："
+        case ";": return "；"
+        case "(": return "（"
+        case ")": return "）"
+        default: return ch
+        }
+    }
+
+    // MARK: - Async Debounced Live Translation
+
+    private var effectiveSourceText: String {
+        if !rawPinyin.isEmpty {
+            return composedText + (currentSelectedPinyinCandidate?.text ?? rawPinyin)
+        }
+        return composedText
+    }
+
+    private func scheduleTranslation(immediate: Bool) {
+        let config = configProvider()
+        let source = effectiveSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        translationTask?.cancel()
+        generation &+= 1
+        let capturedGen = generation
+
+        guard !source.isEmpty else {
+            translationState = .idle
+            return
+        }
+
+        if !immediate && !config.autoLiveTranslate {
+            translationState = .idle
+            return
+        }
+
+        // Skip redundant request if source/target/tone unchanged and already ready
+        if case .ready = translationState,
+           lastTranslatedSource == source,
+           lastTranslatedTarget == targetLanguage,
+           lastTranslatedTone == tone {
+            return
+        }
+
+        let target = targetLanguage
+        let currentTone = tone
+        let debounceMs = immediate ? 0 : max(80, config.liveTranslateDebounceMs)
+        let service = translator
+
+        translationState = .translating
+        syncHUD()
+
+        translationTask = Task { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+            }
+            guard !Task.isCancelled else { return }
+
+            do {
+                let result = try await service.translate(
+                    text: source,
+                    target: target,
+                    tone: currentTone,
+                    configuration: config
+                )
+                guard !Task.isCancelled else { return }
+                self?.handleTranslationSuccess(result, generation: capturedGen)
+            } catch TranslationEngineError.cancelled {
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.handleTranslationFailure(error.localizedDescription, generation: capturedGen, fallbackSource: source)
+            }
+        }
+    }
+
+    private func handleTranslationSuccess(_ result: TranslationResult, generation capturedGen: UInt64) {
+        guard capturedGen == generation else { return }
+        lastTranslatedSource = result.sourceText
+        lastTranslatedTarget = result.targetLanguage
+        lastTranslatedTone = result.tone
+        translationState = .ready(result)
+        selectedTranslationIndex = 0
+
+        if commitOnTranslationReady, let chosen = result.candidates.first {
+            let record = makeHistoryRecord(from: result, chosen: chosen)
+            resetBuffer()
+            syncHUD()
+            onAsyncAction?(.commit(text: chosen.text, historyRecord: record))
+            return
+        }
+
+        syncHUD()
+        onAsyncAction?(.updateUI)
+    }
+
+    private func handleTranslationFailure(_ message: String, generation capturedGen: UInt64, fallbackSource: String) {
+        guard capturedGen == generation else { return }
+        translationState = .error(message)
+
+        if commitOnTranslationReady {
+            // If user hit Return and translation failed, commit original text rather than losing their input!
+            resetBuffer()
+            syncHUD()
+            onAsyncAction?(.commit(text: fallbackSource, historyRecord: nil))
+            return
+        }
+
+        syncHUD()
+        onAsyncAction?(.updateUI)
+    }
+
+    private func makeHistoryRecord(from result: TranslationResult, chosen: TranslationCandidate) -> HistoryRecord {
+        HistoryRecord(
+            sourceText: result.sourceText,
+            translatedText: chosen.text,
+            reading: chosen.reading,
+            targetLanguage: result.targetLanguage,
+            tone: result.tone,
+            engineUsed: result.engineUsed
+        )
+    }
+
+    private func resetBuffer() {
+        translationTask?.cancel()
+        translationTask = nil
+        generation &+= 1
+        composedText = ""
+        clearPinyinState()
+        translationState = .idle
+        selectedTranslationIndex = 0
+        lastTranslatedSource = ""
+        lastTranslatedTarget = nil
+        lastTranslatedTone = nil
+        commitOnTranslationReady = false
+    }
+
+    private func syncHUD() {
+        hud.isVisible = isComposing
+        hud.typingMode = typingMode
+        hud.targetLanguage = targetLanguage
+        hud.tone = tone
+        hud.composedText = composedText
+        hud.formattedPinyin = pinyinQuery.formattedPinyin
+
+        let total = pinyinQuery.candidates.count
+        let totalPages = total == 0 ? 0 : (total + pageSize - 1) / pageSize
+        let start = pinyinPage * pageSize
+        let end = min(total, start + pageSize)
+        if start < end {
+            hud.pinyinPageCandidates = Array(pinyinQuery.candidates[start..<end])
+        } else {
+            hud.pinyinPageCandidates = []
+        }
+        hud.selectedPinyinIndex = selectedPinyinIndex
+        hud.pinyinPage = pinyinPage
+        hud.pinyinTotalPages = totalPages
+
+        hud.translationState = translationState
+        hud.selectedTranslationIndex = selectedTranslationIndex
+        hud.isPendingCommit = commitOnTranslationReady
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}

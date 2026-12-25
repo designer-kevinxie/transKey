@@ -1,0 +1,88 @@
+name: TransKey
+options:
+  bundleIdPrefix: com.transkey.inputmethod
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ENABLE_HARDENED_RUNTIME: NO
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_APP_SANDBOX: NO
+
+targets:
+  TransKeyCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/TransKeyCore
+        excludes:
+          - Resources/**
+      - path: Sources/TransKeyCore/Resources/pinyin_lexicon.tsv
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.transkey.inputmethod.TransKeyCore
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  TransKey:
+    type: application
+    platform: macOS
+    dependencies:
+      - target: TransKeyCore
+      - sdk: InputMethodKit.framework
+      - sdk: Carbon.framework
+      - sdk: NaturalLanguage.framework
+      - sdk: Security.framework
+    sources:
+      - path: Sources/TransKeyApp
+        excludes:
+          - Resources/**
+      - path: Sources/TransKeyApp/Resources/TransKeyMenuIcon.png
+        buildPhase: resources
+      - path: Sources/TransKeyApp/Resources/TransKeyMenuIcon@2x.png
+        buildPhase: resources
+      - path: Sources/TransKeyApp/Resources/TransKeyMenuIconEN.png
+        buildPhase: resources
+      - path: Sources/TransKeyApp/Resources/TransKeyMenuIconEN@2x.png
+        buildPhase: resources
+      - path: Sources/TransKeyApp/Resources/TransKeyMenuIconJA.png
+        buildPhase: resources
+      - path: Sources/TransKeyApp/Resources/TransKeyMenuIconJA@2x.png
+        buildPhase: resources
+      - path: Sources/TransKeyApp/Resources/zh-Hans.lproj
+        buildPhase: resources
+      - path: Sources/TransKeyApp/Resources/en.lproj
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: TransKey
+        PRODUCT_BUNDLE_IDENTIFIER: com.transkey.inputmethod.TransKey
+        INFOPLIST_FILE: Sources/TransKeyApp/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/TransKeyApp/Resources/TransKey.entitlements
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        OTHER_LDFLAGS:
+          - "-weak_framework"
+          - "Translation"
+          - "-weak_framework"
+          - "FoundationModels"
+
+  TransKeyCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    dependencies:
+      - target: TransKeyCore
+    sources:
+      - path: Tests/TransKeyCoreTests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
